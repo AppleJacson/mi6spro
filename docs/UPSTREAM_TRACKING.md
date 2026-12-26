@@ -1,40 +1,51 @@
-# 上游跟进与 Issue / PR 跟踪
+# 上游跟进与 Issue / PR 跟踪（`v18.4` 基线）
 
-本文件记录 `v14` 基线对应的上游仓库状态、已合入项、主动跳过项，以及向 UniXNU / 幻梦仓库提交的反馈。
+## 1. `v18.4` 跟踪的上游基线（2026-12-27）
 
-## 1. 上游仓库基线（`v14`）
-
-| 仓库 | `v14` 基线提交 | 说明 |
+| 仓库 | 基线 Commit | 合并情况 |
 | :--- | :--- | :--- |
-| `UniXNU/UniXNU` | `f6d2ecbb` | 加 `-fmacro-prefix-map` (`patches/v14/` / `patches/UniXNU/0002-xnu-fmacro-prefix-map.patch`) |
-| `UniXNU/UniXNU-sheng` | `ec3a65f` + `#247` + `#200` + `ShengUfs` `macos` 分区 + Data UUID | 包含 `#250` GPU DCVS、`#251`–`#253` 官方 C++23 & `__PRELINK_TEXT` 修复；完整 diff 见 `patches/v14/UniXNU-sheng-v14-16k.patch` |
-| `UniXNU/NativeMetal` | `cb6ca42` + PR `#86` + PR `#83` (`9a951be3`) | 跳过 `#87`/`#88`；完整 diff 见 `patches/v14/NativeMetal-v14-pr83-pr86-on-cb6ca42.patch` |
-| `UniXNU/GopFramebuffer` | `cbc3217` (PR `#20`) | `bool sheng_display_standby_wait_awake()`；diff 见 `patches/v14/GopFramebuffer-pr20-wait-awake-bool.patch` |
-| `zus12873/unixnu-huanmeng` | `7aedfbe` | 文档与打包参考 |
-| `KuriyamaMirai08/kShimC4sheng-3OS` | 本地双系统镜像 | 保留 `kShimC4` 与 392 字节 `KPMF` 双系统表 |
+| `UniXNU/UniXNU` | `ef97191f` (`main`) | **已完整合并 `upstream/main`**（含 #435 8 个 arm64e 补丁、`__NATIVE_RODATA` 映射修复、SMBFS prelink 等 39 个落后提交） |
+| `UniXNU/UniXNU-sheng` | `82b9ecf` (`main`) | **已完整合并 `upstream/main`**（80 个提交：QcomCamera / Virtual UVC、AKS keybag、#291 MMIO 排空、#279 `dpu-vblank`、#273 麦克风 2ms 等） |
+| `zus12873/unixnu-huanmeng` | `299faf45` (`main`) | 幻梦主仓 12-23 后无新提交；其 PR 直接推到了 `UniXNU` 上游（#444、Adreno #46 等） |
+| `UniXNU/NativeMetal` | 基于 `6620131`（v15 稳版） | **未直接跟 `upstream/main` 的 `13fdbea`**（上游 #131 把 main 回退到 `349bfcf` 以隔离 fuxi 改动，会丢掉 sheng 所需修复），而是手工保留 v15 基底 cherry-pick 所需 PR |
+| `UniXNU/GopFramebuffer` | `94af491` + `#21` (`68d383b`) | 合入上游 `#22`–`#30` 及 `#21` MMIO 保护 |
+| `UniXNU/Adreno740` | `f24b2ab` + `#46` | 合入 `#41`–`#45`、`#46` 和 `#35` |
 
-## 2. 本仓库向 16K 底座合入的上游更新
+## 2. `v18.4` 已合入的 Open PR 清单
 
-- **`UniXNU-sheng#250` (`82c7918`)**: GPU DCVS 恢复主线 `simple_ondemand` 阈值（85% 顶频、80ms 降频、1.1x 平滑爬升），保留 `display_wake` 与温控滞回。
-- **`UniXNU-sheng#251`–`#253`**: 官方修复 `ShengFastRpc.cpp` C++23 `-Werror` 编译问题，并把 107 KiB 传感器注册表和 VFS/监听器字符串移出 `__PRELINK_TEXT`。
-- **`NativeMetal#83` + `#86`**: Tier-2 bindless 防护、`load_global` 推测提升防护、sub-16x16 LRZ、原子读写一致性、commit-time argbuf CPU 同步，以及函数克隆 `_uboSpec*` / `_binningVariant*` 拷贝修复。
-- **`E-090aa71`（`AppPredictionClient`）**: 通过 ADT `/chosen/text-fixups` 生效，已在本机 16K 实机验证 4/4 `applied`，`Apps.app` 列表完整恢复。
+| 仓库 | PR | 说明 | 当前在 `v18.4` 的状态 |
+| :--- | :--- | :--- | :--- |
+| `UniXNU/UniXNU` | `#438` | IOServicePM queue activation / arm64e thunk | 已合入代码，正常运行 |
+| `UniXNU/UniXNU` | `#441` | TouchCoalesce header | 已合入（纯 header） |
+| `UniXNU/UniXNU` | `#442` | daemon E-core placement | 已合入，`sched-daemon-ecore=1` 开启 |
+| `UniXNU/UniXNU` | `#444` | icon-cache semantic hash | 已在 `upstream/main` 中 |
+| `UniXNU/UniXNU-sheng` | `#260` | 蓝牙 sleep-quiesced 电源请求 | 已合入代码（未开整机平台休眠） |
+| `UniXNU/UniXNU-sheng` | `#261` | Wi-Fi 802.1X Enterprise | 已合入（连同 Ath12kWifi `#24`） |
+| `UniXNU/UniXNU-sheng` | `#262` | `kern.unixnu_awdl_dp_mode` sysctl | 已合入 |
+| `UniXNU/UniXNU-sheng` | `#294` | WillSleep 充电温控切 `CHG_ONLY` | 已合入 |
+| `UniXNU/UniXNU-sheng` | `#325` | PCIe0 GCC `GDSC_SLEEP_ENA_VOTE` 清除与 retention | 已合入 |
+| `UniXNU/UniXNU-sheng` | `#323` | 电池/快充/`KeyStoreProbe` refkey / text-fixups 调整 | 已合入（补了缺失的 `ShengChargeAuth.h` 字段），但 `aks-keybag`/`aks-refkey` 默认不开 |
+| `UniXNU/UniXNU-sheng` | `#326` | 屏幕旋转、加速度计、虚拟键盘、`ShengTabletUI` | 代码已合入，`als`/`orient` 默认关闭，未打包 `ShengTabletUI.app` |
+| `UniXNU/NativeMetal` | `#122` | 计算 barrier 不可行时不退出 | 已合入（缓存 tag 改为 `v122-barrier1`） |
+| `UniXNU/NativeMetal` | `#134` | FMA 计算着色器路由到 VALU (`ir3_nosalu`) | 已合入并编译进驱动 |
+| `UniXNU/NativeMetal` | `#136` | PM4 scratch 延迟分配 | 已合入并编译进驱动 |
+| `UniXNU/GopFramebuffer` | `#21` | 时钟门控时保护 MDP MMIO | 已合入 |
+| `UniXNU/Adreno740` | `#45` / `#46` / `#35` | ring marker 顺序 / 显示唤醒等待 / dropViews 泄漏 | 全部合入并在 `v18.4` 稳定运行 |
+| `UniXNU/QcomIris` | `#4` / `#5` | AV1 解码 / HEVC 编码修复 | 已合入（`3944d59`） |
+| `UniXNU/Ath12kWifi` | `#24` / `#25` / `#27` | 802.1X / AWDL ROC / 省电 peer 恢复 | 已合入（连同已合主线的 `#26`） |
 
-## 3. 主动跳过项（请勿盲目合入）
+## 3. 尚未合入/评估中的上游项（后续候选）
 
-- **摄像头栈 `UniXNU-sheng#255/#258` + `UniXNU#406-#408`**: `v14` 未合入，且配套 `UniXNU#409`（`arm_vm_init` 映射 `__NATIVE_RODATA`）仍未合入；后续单独开分支验证。
-- **`NativeMetal#87/#88`**: `#88` 仅解决 `#87` 的 `@try/@finally` 在 `-fno-objc-exceptions` 下编译失败问题；`#87` 在实机上曾导致 `WindowServer` 126% CPU 卡死，继续跳过。
-- **`als=2` (`#249`)**: 共享 Apps SMMU 重编程与 `Ath12kWifi` 启动冲突，保持关闭。
-- **`dpu-ubwc=2`**: 实机 120Hz `fence_waits` 从 0.1% 飙升至 88.3%，`waits>=8ms` 58.4%，保持关闭。
-- **`platform-sleep=1` / `disp-standby=3` / `awdl=1`**: 实机隔离确认会引发间歇冻死（`ping` 仍通但桌面/SSH 卡死），`r6`/`v14` 保持关闭。
-- **`aks-data-identity=2`**: 生成新 AKS 身份导致现有 iCloud / 蓝牙 LTK 失效，保持关闭。
+- **`UniXNU/UniXNU#427`**：`power-bridge` 同步系统设置充电上限到 `kern.unixnu_charge_limit`（用户态工具，改起来快，注意固定充电上限会关闭高温充电旁路）。
+- **`UniXNU/UniXNU#448` / `UniXNU-sheng#327`**：4K shared-region / dyld pager 修复（仅适用于 4K 内核，当前原生 16K 不需要）。
+- **`UniXNU/UniXNU-sheng#301`**：真 60Hz 面板时序切换（需配 `GopFramebuffer#25`，改面板 VFP；可先用 `vsync=60` 降 WindowServer 渲染频率）。
+- **`UniXNU/UniXNU-sheng#437` / `UniXNU#437`**：platform sleep hook（高风险项，暂不默认启用）。
 
-## 4. 我们提交的上游跟踪项
+## 4. 历史经验与主动避坑清单（实机验证）
 
-- `UniXNU/UniXNU-sheng#254` (PR): `ShengFastRpc` C++23 & sensor blob `__DATA_CONST` 修复（与上游 `#251/#252` 同类，待维护者决定是否关闭）。
-- `UniXNU/UniXNU-sheng#256` (Issue): 16K 16GB 实机反馈（`als=2` Wi-Fi 冲突、`dpu-ubwc=2` fence_waits、`wifi_aspm+awdl` 断流、`ping` 活着但画面/SSH 冻死）。
-- `UniXNU/NativeMetal#89` (PR): `NMV2ParallelRenderCommandEncoder` `@try/@finally` 清理（与 `#88` 同源）。
-- `UniXNU/NativeMetal#90` (Issue): `cb6ca42` 上 Electron/Chromium 抖音视频花屏、B 站 `Helper (GPU)` 内核 `U` 态死锁。
-- `UniXNU/UniXNU#405` (PR): `-fmacro-prefix-map` 防止 `__PRELINK_TEXT` 溢出。
-- `zus12873/unixnu-huanmeng#2` (Issue): 16GB 原生 16K 实机验证（含 `Apps.app` PASS）与全部坑点汇总。
-- `zus12873/unixnu-huanmeng#1` (PR): 16GB 档位实机交接记录更新。
+- **平台休眠 `platform-sleep=1`**：内核 `PE_builtin_boot_args` 内建默认是 `=1`；若要彻底关闭必须显式在 `unixnu.toml` 写 `platform-sleep=0`（不写不会关）。电池低电量模式（`pmset -b lowpowermode 1`）经实机验证安全且降温明显。
+- **`kern.unixnu_sleep_psci` 不是布尔值**：它是 PSCI 原始状态码，设 `1` 非法（`power_state=0x1`），深睡只可用 `0`（WFI）或 `0x40000004`（核掉电，十进制 `1073741828`）。
+- **`kern.unixnu_ufs_ah8` 单位是毫秒**：写 `1` 是 1ms 休眠导致 UFS 超时风暴，保持 `0`。
+- **`wifi_aspm=1` 与 `awdl=1` 不能同开**：会导致 Wi-Fi TCP 重传超时断流，`wifi_aspm` 保持 `0`。
+- **`dpu-ubwc=2` / `als=2` / `aks-keybag=1` / `aks-refkey=1` / `gpu-ifpc=1`**：在本机 16GB 实机上分别引发看门狗复位、SMMU/传感器卡死、钥匙串 MACF 冲突、IFPC 掉电黑屏，默认参数中全部不开启。
+- **刷写 `VROOTKEY` 必须完整 395 字节**：所有自定义编译内核在打包前都必须过 `scripts/patch_kernel_vroot_uuid.py` 或 `scripts/build_v18_4_images.py`。

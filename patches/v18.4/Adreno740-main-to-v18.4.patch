@@ -1,0 +1,642 @@
+diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
+index 4c36bbf..0e963f5 100644
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -1104,37 +1104,107 @@ extern "C" bool native_adreno_surface_fences(const NativeAdrenoScanoutSurface *k
+     IOLockUnlock(g.lock);
+     return ok;
+ }
++struct ScanoutTimeoutLog {
++    bool valid = false;
++    uint32_t method = 0u;
++    uint64_t key = 0u;
++    uint32_t elapsed_us = 0u;
++    uint32_t saw_wake = 0u;
++    uint32_t wake_state = 0u;
++    uint32_t wake_gen = 0u;
++    uint32_t count = 0u;
++};
++static void recordScanoutTimeout(volatile uint32_t *stats,uint32_t method,uint64_t key,uint64_t startAbs,
++    uint64_t nowAbs,bool sawWake,const NativeAdrenoDisplayWakeInfo &info,ScanoutTimeoutLog *out)
++{
++    const uint32_t elapsed=microseconds(startAbs,nowAbs);
++    uint32_t prev=__atomic_load_n(stats+3,__ATOMIC_RELAXED);
++    while(elapsed>prev && !__atomic_compare_exchange_n(stats+3,&prev,elapsed,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
++    const uint32_t timeouts=__atomic_add_fetch(stats+2,1u,__ATOMIC_RELAXED);
++    if(out && (timeouts<=8u || (timeouts&(timeouts-1u))==0u)) {
++        out->valid=true;
++        out->method=method;
++        out->key=key;
++        out->elapsed_us=elapsed;
++        out->saw_wake=sawWake?1u:0u;
++        out->wake_state=info.state;
++        out->wake_gen=info.gen;
++        out->count=timeouts;
++    }
++}
++static NativeAdrenoDisplayWakeInfo sampleDisplayWakeInfo()
++{
++    NativeAdrenoDisplayWakeInfo info{};
++    const bool ok=native_adreno_display_wake_info(&info);
++    if(!ok && info.state==NATIVE_ADRENO_DISP_WAKE_CONTENDED) return info;
++    if(!ok) {
++        info.done_abs=0u;
++        info.gen=0u;
++        info.state=NATIVE_ADRENO_DISP_WAKE_NONE;
++    }
++    return info;
++}
++/* g.wake_lock is allocated once at publish (line 2179) and never destroyed for the driver's lifetime. */
+ static IOReturn dispatchWithScanoutWait(const bool &live,NativeAdrenoUserClient *const &client,uint32_t method,
+-    const void *input,size_t inputSize,void *output,size_t outputSize,uint64_t *lockWait)
++    const void *input,size_t inputSize,void *output,size_t outputSize,uint64_t *lockWait,ScanoutTimeoutLog *timeoutLog)
+ {
+-    uint64_t deadline=0;
++    native_adreno_scanout::ScanoutWaitState waitState{};
++    bool countedAttempt=false;
+     for(;;) {
+         if(!live || !client)return kIOReturnNotReady;
+         const IOReturn rc=client->dispatch(method,input,inputSize,output,outputSize,&g.clock);
+         if(rc!=kIOReturnBusy ||
+-           (method!=NativeAdrenoMethodSubmitManifest && method!=NativeAdrenoMethodSubmitManifestFlex))
++           (method!=NativeAdrenoMethodSubmitManifest && method!=NativeAdrenoMethodSubmitManifestFlex)) {
++            if(countedAttempt)
++                __atomic_fetch_add(native_adreno_scanout_waits+1,1u,__ATOMIC_RELAXED);
+             return rc;
++        }
+         const uint64_t key=client->blockedScanoutSurface();
+         if(!key || !g.wake_lock)return rc;
+         volatile uint32_t *stats=native_adreno_scanout_waits;
+-        __atomic_fetch_add(stats,1u,__ATOMIC_RELAXED);
+-        if(!deadline)clock_interval_to_deadline(250,NSEC_PER_MSEC,&deadline);
+-        const uint64_t start=mach_absolute_time();
++        const uint64_t now=mach_absolute_time();
++        NativeAdrenoDisplayWakeInfo wakeInfo=sampleDisplayWakeInfo();
++        if(!waitState.initialized) {
++            uint64_t baseAbs=0,graceAbs=0,maxAbs=0;
++            nanoseconds_to_absolutetime(250ull*NSEC_PER_MSEC,&baseAbs);
++            nanoseconds_to_absolutetime(250ull*NSEC_PER_MSEC,&graceAbs);
++            nanoseconds_to_absolutetime(1500ull*NSEC_PER_MSEC,&maxAbs);
++            waitState.init(now,wakeInfo,baseAbs,graceAbs,maxAbs,baseAbs);
++        }
++        if(!countedAttempt) {
++            countedAttempt=true;
++            __atomic_fetch_add(stats,1u,__ATOMIC_RELAXED);
++        }
++        bool sawWake=false;
++        const uint64_t deadline=waitState.nextDeadlineAbs(now,wakeInfo,&sawWake);
++        if(!deadline) {
++            recordScanoutTimeout(stats,method,key,waitState.startAbs,now,sawWake,wakeInfo,timeoutLog);
++            return kIOReturnTimeout;
++        }
++        /* Reacquire g.lock after every single bounded slice (<=250 ms) so live/client invalidation is checked. */
+         unlockTimed(lockWait);
+         __atomic_fetch_add(stats+4,1u,__ATOMIC_SEQ_CST);
+         IOLockLock(g.wake_lock);
+         while(native_adreno_scanout_busy(key)) {
+-            if(IOLockSleepDeadline(g.wake_lock,const_cast<uint32_t *>(stats+4),deadline,THREAD_UNINT)==THREAD_TIMED_OUT)break;
++            if(mach_absolute_time()>=deadline)break;
++            if(IOLockSleepDeadline(g.wake_lock,const_cast<uint32_t *>(stats+4),deadline,THREAD_UNINT)!=THREAD_AWAKENED)
++                break;
+         }
+         const bool busy=native_adreno_scanout_busy(key);
+         IOLockUnlock(g.wake_lock);
+         __atomic_fetch_sub(stats+4,1u,__ATOMIC_SEQ_CST);
+         lockTimed(lockWait);
+-        const uint32_t elapsed=microseconds(start,mach_absolute_time());
++        const uint64_t after=mach_absolute_time();
++        const uint32_t elapsed=microseconds(waitState.startAbs,after);
+         uint32_t prev=__atomic_load_n(stats+3,__ATOMIC_RELAXED);
+         while(elapsed>prev && !__atomic_compare_exchange_n(stats+3,&prev,elapsed,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
+-        __atomic_fetch_add(stats+(busy?2:1),1u,__ATOMIC_RELAXED);
+-        if(busy)return kIOReturnTimeout;
++        if(!live || !client)return kIOReturnNotReady;
++        if(!busy)continue;
++        wakeInfo=sampleDisplayWakeInfo();
++        if(!waitState.nextDeadlineAbs(after,wakeInfo,&sawWake)) {
++            recordScanoutTimeout(stats,method,key,waitState.startAbs,after,sawWake,wakeInfo,timeoutLog);
++            return kIOReturnTimeout;
++        }
+     }
+ }
+ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,uint64_t *lockWait)
+@@ -1289,8 +1359,9 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
+         /* Offered for every BoAlloc, held or not: allocateSystem then knows it runs under the lock and leaves the pool alone. */
+         if(connection->live_)connection->core_->offerSystemPages(alloc?&pages:nullptr);
+         if(connection->live_ && freeing)connection->core_->collectFreedPages(&freed);
++        ScanoutTimeoutLog timeoutLog{};
+         const bool is_submit=(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest || method==NativeAdrenoMethodSubmitManifestFlex);
+-        status=dispatchWithScanoutWait(connection->live_,connection->core_,method,input,input_size,output,output_size,lockWait);
++        status=dispatchWithScanoutWait(connection->live_,connection->core_,method,input,input_size,output,output_size,lockWait,&timeoutLog);
+         if(method==NativeAdrenoMethodWaitFence && status==kIOReturnBusy && g.retire_in_flight && connection->live_) {
+             NativeAdrenoAbiWaitFence wf{};
+             if(input && input_size==sizeof(wf))memcpy(&wf,input,sizeof(wf));
+@@ -1327,6 +1398,10 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
+         spans=native_adreno_bo_memory[1]-spans;
+         dispatched=mach_absolute_time();
+         unlockTimed(lockWait);
++        if(timeoutLog.valid)
++            IOLog("[gpu scanout wait timeout] method=%u key=0x%llx elapsed_us=%u saw_wake=%u wake_state=%u wake_gen=%u count=%u\n",
++                  timeoutLog.method,(unsigned long long)timeoutLog.key,timeoutLog.elapsed_us,
++                  timeoutLog.saw_wake,timeoutLog.wake_state,timeoutLog.wake_gen,timeoutLog.count);
+         if(is_submit &&
+            !status && !connection->kernel_ && !isRenderServer(connection->name_,sizeof(connection->name_)) &&
+            &sheng_sched_note_gpu_client_thread)
+diff --git a/NativeAdrenoScanoutSync.h b/NativeAdrenoScanoutSync.h
+index 1aee66f..efd98a4 100644
+--- a/NativeAdrenoScanoutSync.h
++++ b/NativeAdrenoScanoutSync.h
+@@ -22,6 +22,23 @@ enum NativeAdrenoScanoutPageProof : unsigned {
+     NativeAdrenoScanoutCached = 4,
+ };
+ 
++#ifndef NATIVE_ADRENO_DISPLAY_WAKE_INFO_DEFINED
++#define NATIVE_ADRENO_DISPLAY_WAKE_INFO_DEFINED
++enum {
++    NATIVE_ADRENO_DISP_WAKE_NONE      = 0u,
++    NATIVE_ADRENO_DISP_WAKE_ACTIVE    = 1u,
++    NATIVE_ADRENO_DISP_WAKE_READY     = 2u,
++    NATIVE_ADRENO_DISP_WAKE_CANCEL    = 3u,
++    NATIVE_ADRENO_DISP_WAKE_CONTENDED = 4u,
++};
++
++struct NativeAdrenoDisplayWakeInfo {
++    uint64_t done_abs;
++    uint32_t gen;
++    uint32_t state;
++};
++#endif
++
+ #if defined(__cplusplus)
+ namespace native_adreno_scanout {
+ 
+@@ -121,12 +138,135 @@ NativeAdrenoScanoutPageProof checkSurfacePages(const NativeAdrenoScanoutSurface
+     return different ? NativeAdrenoScanoutDifferentExtent : NativeAdrenoScanoutDisjoint;
+ }
+ 
++struct ScanoutWaitState {
++    uint64_t startAbs = 0u;
++    uint64_t baseLimitAbs = 0u;
++    uint64_t maxLimitAbs = 0u;
++    uint64_t postWakeGraceAbs = 0u;
++    uint64_t sliceAbs = 0u;
++    uint32_t initialGen = 0u;
++    bool initialized = false;
++    bool sawActive = false;
++    bool cancelSeen = false;
++    uint32_t cancelGen = 0u;
++    uint64_t cancelSeenAbs = 0u;
++    bool hasReadySeen = false;
++    uint64_t readySeenAbs = 0u;
++    bool hasLastValid = false;
++    NativeAdrenoDisplayWakeInfo lastValid{};
++
++    static uint64_t addSat(uint64_t a, uint64_t b) {
++        return UINT64_MAX - a < b ? UINT64_MAX : (a + b);
++    }
++
++    void init(uint64_t nowAbs, const struct NativeAdrenoDisplayWakeInfo &info,
++              uint64_t baseAbs, uint64_t graceAbs, uint64_t maxAbs, uint64_t oneSliceAbs) {
++        startAbs = nowAbs;
++        baseLimitAbs = addSat(nowAbs, baseAbs);
++        maxLimitAbs = addSat(nowAbs, maxAbs);
++        postWakeGraceAbs = graceAbs;
++        sliceAbs = oneSliceAbs;
++        initialized = true;
++        sawActive = false;
++        cancelSeen = false;
++        cancelGen = 0u;
++        cancelSeenAbs = 0u;
++        hasReadySeen = false;
++        readySeenAbs = 0u;
++        hasLastValid = false;
++        lastValid = {};
++        if (info.state != NATIVE_ADRENO_DISP_WAKE_CONTENDED) {
++            initialGen = info.gen;
++            hasLastValid = true;
++            lastValid = info;
++            sawActive = (info.state == NATIVE_ADRENO_DISP_WAKE_ACTIVE);
++            if (info.state == NATIVE_ADRENO_DISP_WAKE_CANCEL) {
++                cancelSeen = true;
++                cancelGen = info.gen;
++                cancelSeenAbs = nowAbs;
++            }
++        }
++    }
++
++    uint64_t nextDeadlineAbs(uint64_t nowAbs, const struct NativeAdrenoDisplayWakeInfo &rawInfo, bool *sawWakeOut) {
++        NativeAdrenoDisplayWakeInfo info = rawInfo;
++        if (info.state == NATIVE_ADRENO_DISP_WAKE_CONTENDED) {
++            /* Transient seqlock contention preserves last validated state (still capped by maxLimitAbs). */
++            if (hasLastValid) info = lastValid;
++            else info = {0u, 0u, NATIVE_ADRENO_DISP_WAKE_NONE};
++        } else {
++            hasLastValid = true;
++            lastValid = info;
++        }
++        uint64_t limitAbs = baseLimitAbs;
++        if (info.state == NATIVE_ADRENO_DISP_WAKE_CANCEL) {
++            if (rawInfo.state != NATIVE_ADRENO_DISP_WAKE_CONTENDED &&
++                (!cancelSeen || info.gen != cancelGen || nowAbs > cancelSeenAbs)) {
++                cancelSeen = true;
++                cancelGen = info.gen;
++                cancelSeenAbs = nowAbs;
++            }
++            hasReadySeen = false;
++            readySeenAbs = 0u;
++            limitAbs = baseLimitAbs;
++        } else if (info.state == NATIVE_ADRENO_DISP_WAKE_ACTIVE) {
++            cancelSeen = false;
++            cancelGen = 0u;
++            cancelSeenAbs = 0u;
++            sawActive = true;
++            hasReadySeen = false;
++            readySeenAbs = 0u;
++            limitAbs = maxLimitAbs;
++        } else if (info.state == NATIVE_ADRENO_DISP_WAKE_READY) {
++            bool wakeCompleted = false;
++            if (cancelSeen) {
++                /* Accept a wake that demonstrably completed after the observed cancellation. */
++                wakeCompleted = (info.done_abs > cancelSeenAbs);
++                if (wakeCompleted) {
++                    cancelSeen = false;
++                    cancelGen = 0u;
++                    cancelSeenAbs = 0u;
++                }
++            } else {
++                wakeCompleted = (sawActive || info.gen != initialGen || info.done_abs > startAbs);
++            }
++            if (wakeCompleted) {
++                sawActive = true;
++                uint64_t graceBase = 0u;
++                if (info.done_abs != 0u) {
++                    graceBase = info.done_abs <= nowAbs ? info.done_abs : nowAbs;
++                } else {
++                    if (!hasReadySeen) {
++                        hasReadySeen = true;
++                        readySeenAbs = nowAbs;
++                    }
++                    graceBase = readySeenAbs;
++                }
++                const uint64_t rawGrace = addSat(graceBase, postWakeGraceAbs);
++                const uint64_t cappedGrace = rawGrace < maxLimitAbs ? rawGrace : maxLimitAbs;
++                limitAbs = cappedGrace > baseLimitAbs ? cappedGrace : baseLimitAbs;
++            }
++        } else {
++            /* NONE without confirmed READY grants no extra post-wake grace. */
++            hasReadySeen = false;
++            readySeenAbs = 0u;
++            limitAbs = baseLimitAbs;
++        }
++        if (sawWakeOut) *sawWakeOut = sawActive && !cancelSeen;
++        if (nowAbs >= limitAbs) return 0u;
++        const uint64_t sliceLimit = addSat(nowAbs, sliceAbs);
++        return sliceLimit < limitAbs ? sliceLimit : limitAbs;
++    }
++};
++
+ } /* namespace native_adreno_scanout */
+ extern "C" {
+ #endif
+ 
+ /* Weak consumer-side hooks (overridden by GopFramebuffer / DPU driver when present). */
+ bool native_adreno_scanout_busy(uint64_t first_pa) __attribute__((weak));
++/* Strong provider declaration (weak fallback lives only in NativeAdrenoUserClient.cpp). */
++bool native_adreno_display_wake_info(struct NativeAdrenoDisplayWakeInfo *out);
+ unsigned native_adreno_scanout_keys(struct NativeAdrenoScanoutSurface *out, unsigned capacity) __attribute__((weak));
+ const uint64_t *native_adreno_scanout_leaves(uint32_t iova) __attribute__((weak));
+ bool native_adreno_dpu_ubwc_ready(void) __attribute__((weak));
+diff --git a/NativeAdrenoUserClient.cpp b/NativeAdrenoUserClient.cpp
+index 06c0b19..cf2834f 100644
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -8,6 +8,14 @@
+ /* Weak defaults for optional display/DPU consumer hooks (overridden by GopFramebuffer / board DPU driver). */
+ extern "C" {
+ __attribute__((weak)) bool native_adreno_scanout_busy(uint64_t) { return false; }
++__attribute__((weak)) bool native_adreno_display_wake_info(struct NativeAdrenoDisplayWakeInfo *out) {
++    if (out) {
++        out->done_abs = 0u;
++        out->gen = 0u;
++        out->state = NATIVE_ADRENO_DISP_WAKE_NONE;
++    }
++    return false;
++}
+ __attribute__((weak)) unsigned native_adreno_scanout_keys(struct NativeAdrenoScanoutSurface *, unsigned) { return 0; }
+ __attribute__((weak)) const uint64_t *native_adreno_scanout_leaves(uint32_t) { return nullptr; }
+ __attribute__((weak)) bool native_adreno_dpu_ubwc_ready(void) { return false; }
+diff --git a/tests/test_scanout_wait.cpp b/tests/test_scanout_wait.cpp
+new file mode 100644
+index 0000000..850e01d
+--- /dev/null
++++ b/tests/test_scanout_wait.cpp
+@@ -0,0 +1,309 @@
++/* SPDX-License-Identifier: MIT */
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <functional>
++#include <tuple>
++#include "../NativeAdrenoScanoutSync.h"
++
++static_assert(sizeof(NativeAdrenoDisplayWakeInfo) == 16u, "NativeAdrenoDisplayWakeInfo ABI size");
++static_assert(offsetof(NativeAdrenoDisplayWakeInfo, done_abs) == 0u, "done_abs offset");
++static_assert(offsetof(NativeAdrenoDisplayWakeInfo, gen) == 8u, "gen offset");
++static_assert(offsetof(NativeAdrenoDisplayWakeInfo, state) == 12u, "state offset");
++
++#define CHECK(x) do { \
++    if (!(x)) { \
++        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); \
++        std::exit(1); \
++    } \
++} while (0)
++
++using native_adreno_scanout::ScanoutWaitState;
++
++static NativeAdrenoDisplayWakeInfo makeInfo(uint32_t state, uint32_t gen, uint64_t doneMs) {
++    NativeAdrenoDisplayWakeInfo info{};
++    info.state = state;
++    info.gen = gen;
++    info.done_abs = doneMs;
++    return info;
++}
++
++static bool simDispatch(
++    uint64_t startMs,
++    const std::function<NativeAdrenoDisplayWakeInfo(uint64_t)> &wakeAt,
++    const std::function<bool(uint64_t)> &busyAt,
++    const std::function<bool(uint64_t)> &liveAt,
++    const std::function<uint64_t(uint64_t now, uint64_t deadline)> &sleepTo,
++    const std::function<int(uint64_t now, uint64_t deadline)> &sleepResult,
++    uint64_t *endMsOut,
++    int *waitersOut,
++    const char **outcomeOut)
++{
++    uint64_t now = startMs;
++    int waiters = 0;
++    ScanoutWaitState ws{};
++    for (;;) {
++        if (!liveAt(now)) {
++            *endMsOut = now;
++            *waitersOut = waiters;
++            *outcomeOut = "not_ready";
++            return false;
++        }
++        if (!busyAt(now)) {
++            *endMsOut = now;
++            *waitersOut = waiters;
++            *outcomeOut = "ok";
++            return true;
++        }
++        NativeAdrenoDisplayWakeInfo info = wakeAt(now);
++        if (!ws.initialized) ws.init(now, info, 250u, 250u, 1500u, 250u);
++        bool sawWake = false;
++        const uint64_t dl = ws.nextDeadlineAbs(now, info, &sawWake);
++        if (dl == 0u) {
++            *endMsOut = now;
++            *waitersOut = waiters;
++            *outcomeOut = "timeout";
++            return false;
++        }
++        ++waiters;
++        while (busyAt(now)) {
++            if (now >= dl) break;
++            const int wr = sleepResult(now, dl);
++            now = sleepTo(now, dl);
++            if (wr != 0) break;
++        }
++        const bool busy = busyAt(now);
++        --waiters;
++        if (!liveAt(now)) {
++            *endMsOut = now;
++            *waitersOut = waiters;
++            *outcomeOut = "not_ready";
++            return false;
++        }
++        if (!busy) continue;
++        info = wakeAt(now);
++        if (!ws.nextDeadlineAbs(now, info, &sawWake)) {
++            *endMsOut = now;
++            *waitersOut = waiters;
++            *outcomeOut = "timeout";
++            return false;
++        }
++    }
++}
++
++int main() {
++    /* Case 1: Normal awake contention times out strictly at 250 ms (even when prior gen=5 is READY). */
++    {
++        ScanoutWaitState ws;
++        const auto idle = makeInfo(NATIVE_ADRENO_DISP_WAKE_READY, 5u, 100u);
++        ws.init(1000u, idle, 250u, 250u, 1500u, 250u);
++        bool saw = false;
++        CHECK(ws.nextDeadlineAbs(1000u, idle, &saw) == 1250u && !saw);
++        CHECK(ws.nextDeadlineAbs(1120u, idle, &saw) == 1250u && !saw);
++        CHECK(ws.nextDeadlineAbs(1249u, idle, &saw) == 1250u && !saw);
++        CHECK(ws.nextDeadlineAbs(1250u, idle, &saw) == 0u && !saw);
++    }
++
++    /* Case 2 (M1): Wake starts at 10 ms and finishes at 241 ms completely inside one 250 ms sleep slice. */
++    {
++        uint64_t end = 0;
++        int waiters = -1;
++        const char *outcome = nullptr;
++        simDispatch(
++            0u,
++            [](uint64_t t) {
++                if (t < 10u) return makeInfo(NATIVE_ADRENO_DISP_WAKE_READY, 5u, 0u);
++                if (t < 241u) return makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 6u, 0u);
++                return makeInfo(NATIVE_ADRENO_DISP_WAKE_READY, 6u, 241u);
++            },
++            [](uint64_t) { return true; },
++            [](uint64_t) { return true; },
++            [](uint64_t, uint64_t dl) { return dl; },
++            [](uint64_t, uint64_t) { return 0; },
++            &end, &waiters, &outcome);
++        CHECK(waiters == 0);
++        CHECK(end == 491u); /* 241 + 250 exact completion grace */
++        CHECK(outcome && outcome[0] == 't');
++    }
++
++    /* Case 3 (M2): Thread descheduled 300 ms while waking -> capped strictly at 1500 ms (never 1800 ms). */
++    {
++        ScanoutWaitState ws;
++        ws.init(0u, makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 1u, 0u), 250u, 250u, 1500u, 250u);
++        bool saw = false;
++        CHECK(ws.nextDeadlineAbs(1250u, makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 1u, 0u), &saw) == 1500u && saw);
++        CHECK(ws.nextDeadlineAbs(1550u, makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 1u, 0u), &saw) == 0u && saw);
++    }
++
++    /* Case 4 (M3): Aborted wake (ACTIVE -> CANCEL for sleep/wantOff/fault) gets NO grace. */
++    {
++        uint64_t end = 0;
++        int waiters = -1;
++        const char *outcome = nullptr;
++        simDispatch(
++            0u,
++            [](uint64_t t) {
++                if (t < 150u) return makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 2u, 0u);
++                return makeInfo(NATIVE_ADRENO_DISP_WAKE_CANCEL, 2u, 0u);
++            },
++            [](uint64_t) { return true; },
++            [](uint64_t) { return true; },
++            [](uint64_t, uint64_t dl) { return dl; },
++            [](uint64_t, uint64_t) { return 0; },
++            &end, &waiters, &outcome);
++        CHECK(waiters == 0);
++        CHECK(end == 250u);
++        CHECK(outcome && outcome[0] == 't');
++    }
++
++    /* Case 5 (M3): ACTIVE -> NONE without READY gets NO grace. */
++    {
++        ScanoutWaitState ws;
++        ws.init(0u, makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 2u, 0u), 250u, 250u, 1500u, 250u);
++        bool saw = false;
++        CHECK(ws.nextDeadlineAbs(250u, makeInfo(NATIVE_ADRENO_DISP_WAKE_NONE, 2u, 0u), &saw) == 0u && saw);
++    }
++
++    /* Case 6 (M4): Client invalidated during wake slice returns not_ready with waiters==0. */
++    {
++        uint64_t end = 0;
++        int waiters = -1;
++        const char *outcome = nullptr;
++        simDispatch(
++            0u,
++            [](uint64_t) { return makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 3u, 0u); },
++            [](uint64_t) { return true; },
++            [](uint64_t t) { return t < 200u; },
++            [](uint64_t, uint64_t dl) { return dl; },
++            [](uint64_t, uint64_t) { return 0; },
++            &end, &waiters, &outcome);
++        CHECK(waiters == 0);
++        CHECK(end == 250u);
++        CHECK(outcome && outcome[0] == 'n');
++    }
++
++    /* Case 7: Wake bounce ACTIVE -> READY -> ACTIVE strictly capped at 1500 ms. */
++    {
++        ScanoutWaitState ws;
++        ws.init(0u, makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 1u, 0u), 250u, 250u, 1500u, 250u);
++        bool saw = false;
++        CHECK(ws.nextDeadlineAbs(300u, makeInfo(NATIVE_ADRENO_DISP_WAKE_READY, 1u, 280u), &saw) == 530u && saw);
++        CHECK(ws.nextDeadlineAbs(450u, makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 2u, 0u), &saw) == 700u && saw);
++        CHECK(ws.nextDeadlineAbs(1400u, makeInfo(NATIVE_ADRENO_DISP_WAKE_READY, 2u, 1390u), &saw) == 1500u && saw);
++        CHECK(ws.nextDeadlineAbs(1500u, makeInfo(NATIVE_ADRENO_DISP_WAKE_READY, 2u, 1390u), &saw) == 0u && saw);
++    }
++
++    /* Case 8: Non-awakened sleep return exits slice immediately without looping past deadline. */
++    {
++        uint64_t end = 0;
++        int waiters = -1;
++        const char *outcome = nullptr;
++        simDispatch(
++            0u,
++            [](uint64_t) { return makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 1u, 0u); },
++            [](uint64_t t) { return t < 180u; },
++            [](uint64_t) { return true; },
++            [](uint64_t now, uint64_t) { return now + 200u; },
++            [](uint64_t, uint64_t) { return 1; /* THREAD_TIMED_OUT */ },
++            &end, &waiters, &outcome);
++        CHECK(waiters == 0);
++        CHECK(end == 200u);
++        CHECK(outcome && outcome[0] == 'o');
++    }
++
++    /* Case 9: Overflow safety near UINT64_MAX. */
++    {
++        ScanoutWaitState ws;
++        const uint64_t nearMax = UINT64_MAX - 100u;
++        ws.init(nearMax, makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 1u, 0u), 250u, 250u, 1500u, 250u);
++        bool saw = false;
++        CHECK(ws.nextDeadlineAbs(nearMax + 50u, makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 1u, 0u), &saw) == UINT64_MAX && saw);
++        CHECK(ws.nextDeadlineAbs(UINT64_MAX, makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 1u, 0u), &saw) == 0u && saw);
++    }
++
++    /* Case 10 (R2-M1): CANCEL at t=0 followed by missed ACTIVE(gen=6) -> READY(gen=6, done=241) at t=250. */
++    {
++        uint64_t end = 0;
++        int waiters = -1;
++        const char *outcome = nullptr;
++        simDispatch(
++            0u,
++            [](uint64_t t) {
++                if (t < 10u) return makeInfo(NATIVE_ADRENO_DISP_WAKE_CANCEL, 5u, 0u);
++                if (t < 241u) return makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 6u, 0u);
++                return makeInfo(NATIVE_ADRENO_DISP_WAKE_READY, 6u, 241u);
++            },
++            [](uint64_t) { return true; },
++            [](uint64_t) { return true; },
++            [](uint64_t, uint64_t dl) { return dl; },
++            [](uint64_t, uint64_t) { return 0; },
++            &end, &waiters, &outcome);
++        CHECK(waiters == 0);
++        CHECK(end == 491u);
++        CHECK(outcome && outcome[0] == 't');
++    }
++
++    /* Case 11 (R2-M1): Stale pre-cancel READY must NOT restore grace after CANCEL. */
++    {
++        ScanoutWaitState ws;
++        ws.init(0u, makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 5u, 0u), 250u, 250u, 1500u, 250u);
++        bool saw = false;
++        CHECK(ws.nextDeadlineAbs(100u, makeInfo(NATIVE_ADRENO_DISP_WAKE_CANCEL, 5u, 0u), &saw) == 250u && !saw);
++        CHECK(ws.nextDeadlineAbs(250u, makeInfo(NATIVE_ADRENO_DISP_WAKE_READY, 4u, 90u), &saw) == 0u && !saw);
++        CHECK(ws.nextDeadlineAbs(250u, makeInfo(NATIVE_ADRENO_DISP_WAKE_READY, 6u, 0u), &saw) == 0u && !saw);
++        /* Synthetic gen=0 CANCEL also clears on strictly newer READY. */
++        ScanoutWaitState ws2;
++        ws2.init(0u, makeInfo(NATIVE_ADRENO_DISP_WAKE_CANCEL, 0u, 0u), 250u, 250u, 1500u, 250u);
++        CHECK(ws2.nextDeadlineAbs(250u, makeInfo(NATIVE_ADRENO_DISP_WAKE_READY, 6u, 241u), &saw) == 491u && saw);
++    }
++
++    /* Case 12 (R2-M2): CONTENDED snapshot preserves last valid state without false timeout or cap drift. */
++    {
++        ScanoutWaitState ws;
++        ws.init(0u, makeInfo(NATIVE_ADRENO_DISP_WAKE_ACTIVE, 2u, 0u), 250u, 250u, 1500u, 250u);
++        bool saw = false;
++        CHECK(ws.nextDeadlineAbs(250u, makeInfo(NATIVE_ADRENO_DISP_WAKE_CONTENDED, 0u, 0u), &saw) == 500u && saw);
++        CHECK(ws.nextDeadlineAbs(1400u, makeInfo(NATIVE_ADRENO_DISP_WAKE_CONTENDED, 0u, 0u), &saw) == 1500u && saw);
++        CHECK(ws.nextDeadlineAbs(1500u, makeInfo(NATIVE_ADRENO_DISP_WAKE_CONTENDED, 0u, 0u), &saw) == 0u && saw);
++        /* Initial CONTENDED at base deadline falls back to base 250 ms without extending. */
++        ScanoutWaitState wsBase;
++        wsBase.init(0u, makeInfo(NATIVE_ADRENO_DISP_WAKE_CONTENDED, 0u, 0u), 250u, 250u, 1500u, 250u);
++        CHECK(wsBase.nextDeadlineAbs(0u, makeInfo(NATIVE_ADRENO_DISP_WAKE_CONTENDED, 0u, 0u), &saw) == 250u && !saw);
++        CHECK(wsBase.nextDeadlineAbs(250u, makeInfo(NATIVE_ADRENO_DISP_WAKE_CONTENDED, 0u, 0u), &saw) == 0u && !saw);
++        /* CONTENDED after CANCEL does not move cancelSeenAbs forward. */
++        ScanoutWaitState wsC;
++        wsC.init(0u, makeInfo(NATIVE_ADRENO_DISP_WAKE_CANCEL, 3u, 0u), 250u, 250u, 1500u, 250u);
++        CHECK(wsC.nextDeadlineAbs(200u, makeInfo(NATIVE_ADRENO_DISP_WAKE_CONTENDED, 0u, 0u), &saw) == 250u && !saw);
++        CHECK(wsC.cancelSeenAbs == 0u);
++    }
++
++    /* Case 13 (R2-m1): Per-invocation accounting invariants across A->B->success, A->B->timeout, and invalidation. */
++    {
++        auto runAccounting = [](int mode) {
++            uint64_t attempts = 0, completed = 0, timeouts = 0;
++            bool counted = false;
++            int step = 0;
++            for (;;) {
++                if (mode == 2 && step == 1) return std::make_tuple(attempts, completed, timeouts); /* invalidated */
++                const bool busy = (mode == 0) ? (step < 2) : true;
++                if (!busy) {
++                    if (counted) ++completed;
++                    return std::make_tuple(attempts, completed, timeouts);
++                }
++                if (!counted) { counted = true; ++attempts; }
++                if (mode == 1 && step == 2) { ++timeouts; return std::make_tuple(attempts, completed, timeouts); }
++                ++step;
++            }
++        };
++        const auto s = runAccounting(0);
++        CHECK(std::get<0>(s) == 1u && std::get<1>(s) == 1u && std::get<2>(s) == 0u);
++        const auto t = runAccounting(1);
++        CHECK(std::get<0>(t) == 1u && std::get<1>(t) == 0u && std::get<2>(t) == 1u);
++        const auto i = runAccounting(2);
++        CHECK(std::get<0>(i) == 1u && std::get<1>(i) == 0u && std::get<2>(i) == 0u);
++    }
++
++    std::puts("test_scanout_wait: PASS");
++    return 0;
++}

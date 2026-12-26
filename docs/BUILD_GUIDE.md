@@ -1,153 +1,131 @@
-# 从零编译与打包指南（macOS 主机，v14 原生 16 KiB）
+# 从零编译与打包指南（macOS 主机，`v18.4` 原生 16 KiB）
 
-本文档说明如何在 Apple Silicon Mac 上从源码编译 **小米平板 6S Pro（`sheng`，16GB RAM + 1TB / 455 GiB macOS 分区）** 的原生 **16 KiB 页** macOS 27.3 (`26C5035r`) 内核与驱动，并打包双系统镜像（`boot_a` + `boot_b`）。
+本文档说明如何在 Apple Silicon Mac 上从源码编译并打包 **小米平板 6S Pro（`sheng`，16GB RAM + 1TB / 双系统 `macos` 分区）** 的原生 **16 KiB 页** macOS 27.3 (`26C5035r`) 镜像（`boot_a` 双系统 + `boot_b` 独立直启）。
 
 ---
 
 ## 一、宿主机依赖准备
 
-- Xcode Command Line Tools（`clang`、`codesign`、`xcrun`、`codesign`）
-- `cmake`、`ninja`、`meson`、`bison`、`mtools`（`mcopy` / `mdir`）、`dtc`
+- Xcode（完整版，本文使用 Xcode 26.x 路径 `/Applications/Xcode.app` 或 `~/Downloads/Xcode.app`，含 iPhoneOS 26.5 SDK 与 `codesign`）
+  - `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer` 或设置 `DEVELOPER_DIR`
+- 构建工具：`cmake`、`ninja`、`meson`、`bison`、`mtools`（`mcopy` / `mdir`）、`dtc`、`llvm`（`llvm-objcopy` / `llvm-nm` / `llvm-size` / `llvm-readelf`）
 - `glslangValidator`（用于 NativeMetal / Mesa Turnip）
-- `TianoCompress`（EDK II BaseTools，位于 `uefi-sheng/Mu_Basecore/BaseTools/Source/C/bin/TianoCompress`，用于 `UNXNFAT1` 分块压缩）
+- `TianoCompress`（EDK II BaseTools，编译 `uefi-sheng/Mu_Basecore` BaseTools 后位于 `BaseTools/Source/C/bin/TianoCompress`；用于 `UNXNFAT1` 分块压缩）
 - `rustup`（`1.98.0` 含 `rust-src` / `llvm-tools` 与 `arm64e-apple-darwin` 目标）
-- Python 3.12+（`tomllib` 等，用于 `./unixnu`）与普通 `python3`（可用于本仓库独立脚本）
-- `android-platform-tools`（`fastboot`）
+- Python **3.12+**（`./unixnu` 依赖 `tomllib`；本仓库脚本也兼容 Python 3.12）
+- Android platform-tools（`fastboot`）
 
 ---
 
-## 二、拉取源码并切换到 `v14` 基线
+## 二、准备源码并应用 `v18.4` 补丁
+
+需要准备三个目录：`UniXNU`、`UniXNU-sheng`、`uefi-sheng`（它们之间存在相对路径依赖 `board.toml` 里的 `"unixnu" = "../UniXNU"`，建议放在同一个工作目录下）。
 
 ```bash
-git clone https://github.com/zus12873/unixnu-huanmeng.git
-cd unixnu-huanmeng
-git submodule update --init --recursive
+# 在工作目录下操作
+WORKSPACE=$(pwd)
+git clone https://github.com/UniXNU/UniXNU.git
+git clone https://github.com/UniXNU/UniXNU-sheng.git
+git clone https://github.com/UniXNU/uefi-sheng.git
+
+cd UniXNU && git checkout --detach ef97191f && cd ..
+cd UniXNU-sheng && git checkout --detach 82b9ecf && git submodule update --init --recursive && cd ..
+
+# 初始化 UniXNU 的子模块，然后对齐到 v18.4 要求的子模块 commit
+cd UniXNU && git submodule update --init --recursive && cd ..
 ```
 
-关键组件基线（2026-12-20/21）：
-- `UniXNU`: `f6d2ecbb` + `patches/UniXNU/0002-xnu-fmacro-prefix-map.patch`（或确保 `build-xnu-4k-baseline.sh` 传入 `-fmacro-prefix-map`）
-- `UniXNU-sheng`: `ec3a65f`（已含 `#250` GPU DCVS、`#251`–`#253` 官方修复）再应用 `patches/v14/UniXNU-sheng-v14-16k.patch`（含 `#247` dpWorker、`#200` PMIC 重启修复、`ShengUfs` `macos` 分区、本机 Data UUID `C1A1BED5-0202-4E01-9131-99CA91627DA5`）
-  - 如自行构建，请将 `configs/sheng_macos_defconfig` 中 `CONFIG_XNU_OWNER_DATA_VOLUME_UUID` 改为目标机器实际 Data 卷 UUID。
-- `GopFramebuffer`: `53f49cd` + `patches/v14/GopFramebuffer-pr20-wait-awake-bool.patch`（即 `cbc3217`）
-- `NativeMetal`: `cb6ca42` + `patches/v14/NativeMetal-v14-pr83-pr86-on-cb6ca42.patch`（PR `#86` + `#83`，`9a951be3`；**跳过 `#87/#88`**）
+### 应用 `v18.4` 全套源码补丁（推荐）
+
+先克隆本仓库（`mi6spro`）：
+
+```bash
+git clone https://github.com/meqinxi-hub/mi6spro.git
+MI6=$(pwd)/mi6spro
+```
+
+用一键补丁脚本应用 6 个组件的 patch 并 checkout 到精确子模块 commit：
+
+```bash
+# 先预检（--dry-run 不修改文件）
+python3.12 "$MI6/scripts/apply_v18_4_sources.py" --workspace "$WORKSPACE" --dry-run
+
+# 正式应用补丁和子模块 pin
+python3.12 "$MI6/scripts/apply_v18_4_sources.py" --workspace "$WORKSPACE" --apply
+```
+
+> **必须核对的两项设备私有配置（换自己的平板必改！）**：
+> 1. `UniXNU-sheng/configs/sheng_macos_defconfig` 中 `CONFIG_XNU_OWNER_DATA_VOLUME_UUID` 必须是你平板当前 Data 卷的真实 APFS UUID（可用 `diskutil info /System/Volumes/Data` 查看）。本仓库默认写的是作者本机 `C1A1BED5-0202-4E01-9131-99CA91627DA5`。
+> 2. `UniXNU-sheng/drivers/ShengUfs/RootLayout.h` 中分区名应保持 `"macos"`（双系统专用分区），单分区方案不要照抄。
+
+确保 `UniXNU/scripts/build-xnu-4k-baseline.sh` 的 `EXTRA_CFLAGS` 带有 `-fmacro-prefix-map`（v18 分支已内置该 commit；若从干净基线打 patch，`UniXNU-upstream-to-v18.4.patch` 已包含）。
 
 ---
 
-## 三、编译内核（原生 16 KiB + 16GB）
+## 三、编译原生 16 KiB 内核（含驱动 prelink）
 
 ```bash
-cd UniXNU
-python3.12 ./unixnu kernel \
-  -D ../UniXNU-sheng \
-  --os macos-27.3-26C5035r \
-  --local . \
-  -j 12
+export PATH="/Users/$USER/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+cd "$WORKSPACE/UniXNU"
+
+XNU_ARM64_16K_PAGES=1 ./unixnu kernel   --device "$WORKSPACE/UniXNU-sheng"   --os macos-27.3-26C5035r   -j 8
 ```
 
-输出：`UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/kernel/kernel.macho`
+编译产物：`UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/kernel/kernel.macho`（约 147 MB 的 Kernel Collection）。
 
-### 封口三连（必须按顺序）
-
-```bash
-# 1) 修补 395 字节 VROOTKEY 与 APFS Data UUID（使用该机此前能正常启动的 kernel / VROOT 参考）
-python3 scripts/patch_kernel_vroot_uuid.py \
-  --kernel out/sheng/macos-27.3-26C5035r/sheng_macos/kernel/kernel.macho \
-  --vroot-from <reference-kernel.macho> \
-  --old-data-uuid 79157BD4-6A8C-45D6-A0EB-11FEA89BDE46 \
-  --new-data-uuid C1A1BED5-0202-4E01-9131-99CA91627DA5 \
-  --output huanmeng-kernel-v14.macho
-
-# 2) 封核心加密 POST HMAC（必须指定 UNIXNU_XNU_ARCH=arm64e）
-UNIXNU_XNU_ARCH=arm64e python3 UniXNU/scripts/seal-source-crypto-kernel.py huanmeng-kernel-v14.macho
-# 自动生成 huanmeng-kernel-v14.macho.crypto-hmac.json
-```
+> **注意**：`kernel.macho` 此时的 VROOTKEY 还是上游默认占位 key，**不能直接刷入双系统盘**！
 
 ---
 
-## 四、编译 16 KiB `NativeAdrenoMetal.bundle`（NativeMetal）
+## 四、编译 16 KiB 页签名的 NativeMetal 驱动
+
+NativeMetal 在 `v18` 中独立于内核编译（源码可放在 `UniXNU/drivers/NativeMetal` 或单独目录）：
 
 ```bash
-python3 UniXNU/scripts/build-native-metal-plugin.py \
-  --target macos27 \
-  --pagesize 16384 \
-  --source UniXNU/drivers/NativeMetal \
-  --out v14-native-metal
+export UNIXNU_CODESIGN_PAGESIZE=16384
+python3.12 UniXNU/scripts/build-native-metal-plugin.py   --target macos27   --source "$WORKSPACE/UniXNU/drivers/NativeMetal"   --pagesize 16384   --out /path/to/v18-native-metal
 ```
 
-- 输出目录包含 `Contents/MacOS/NativeAdrenoMetal` 与 332 个预编译 `.nmir3` 着色器缓存。
-- 记录签名 CDHash（`codesign -dvvv v14-native-metal/Contents/MacOS/NativeAdrenoMetal` 的 `CDHash=`，v14 为 `39d138f7544d1d7372e231b5196142f7979f5ad7`）。
-- 用 `scripts/repack_gpuaddon_audio.py` 替换 `gpuaddon` 中的 `GPUBundles/NativeAdrenoMetal.bundle/`（保留 `ShengAudio.driver` 及其他组件）：
+- 需要 macOS 27.3 的预编译 `.nmir3` 着色器缓存时，可额外传入 `--air-cache-tar <预编译着色器缓存包.tar.gz>`（332 个 `.nmir3`），省去数分钟逐 shader 编译。
+- 构建完成后记录 `CDHash`：
   ```bash
-  python3 scripts/repack_gpuaddon_audio.py kernel.macho.gpuaddon huanmeng-gpuaddon-v14.bin \
-    --metal-bundle v14-native-metal
+  codesign -dvvv /path/to/v18-native-metal 2>&1 | grep CDHash=
   ```
-- 用 `scripts/patch_trustcache.py` 或 `UniXNU/scripts/trust-append-module.py` 将新 CDHash 写入 `trustcache`：
-  ```bash
-  python3 scripts/patch_trustcache.py kernel.macho.trustcache huanmeng-trustcache-v14.bin \
-    --cdhash 39d138f7544d1d7372e231b5196142f7979f5ad7
-  ```
+  （实机 `v18.4` 的 CDHash 为 `18c4cff16f8675e1837b52935b526391556975d9`。）
 
 ---
 
-## 五、修补 ADT（16GB 窗口 + 4 条 `text-fixups`）
+## 五、准备封装参考文件（来自你本机一份能正常启动的 16G 镜像）
 
-保留 16GB `darwinboot-memory-size = 0x340000000` 与 `/defaults/insecure_hpr=1`，并写入 4 条 `text-fixups`（含 `AppPredictionClient` 修复 `Apps.app`）：
+`pack_boot_images.py` 是**增量重封装器**：它保留参考镜像里的 16GB UEFI 引导头、`kShimC4` 双系统菜单、ADT 16GB 窗口和 `kernel.macho.vroot` / `scratch-data.img`（455 GiB 种子），只替换内核、配置、ADT 的 fixups、GPU bundle 和 trustcache。
 
-```bash
-# 方式 A：只改 /chosen/text-fixups（无损、逐属性校验；推荐）
-python3 scripts/patch_chosen_text_fixups.py kernel.macho.adt kernel-v14.adt
+你至少需要一份**该平板原本就能启动的 16G 参考镜像（以及同一代的 `boot_a`）**，先解包拿到这些参考件（以 `v15` 为例）：
+- `v15-fat.img`：参考镜像 FAT32 ESP 原始镜像（256 MiB）
+- `sheng-huanmeng-16g-455g-v15.img` / `boot_a-dualboot-huanmeng-16g-455g-v15.img`：参考 `boot_b` / `boot_a`
+- `huanmeng-kernel-v15.macho`：**`--vroot-from` 的来源**（包含你机器 UFS root policy 匹配的 395 字节 `VROOTKEY`）
+- `v13-r2-fixed.adt` 或 `v15` 镜像里的 `kernel.macho.adt`（含 `darwinboot-memory-size=0x340000000`）
+- 参考 `gpuaddon`（含 `ShengAudio.driver` 等）和参考 `trustcache`
 
-# 方式 B：全量 ADT 修补（同时注入 insecure_hpr 与芯片名）
-python3 scripts/patch_adt.py kernel.macho.adt kernel-v14.adt \
-  --soc-name "Qualcomm Snapdragon 8 Gen 2" \
-  --apply-text-fixups
-```
-
-> ⚠️ 切勿向 ADT 写入 `SupportsSiriKey`（会触发 `hiservices-xpcservice` 崩溃限流）。
-> 如用于另一台机器，请确认其 ADT 的 16GB 内存窗口（`darwinboot-memory-size`）与 UEFI 16GB 补丁一致。
+> **为什么 `--vroot-from` 绝对不能省？**
+> 历史 `v16` 全系列黑屏回 fastboot 就是因为漏拷了 395 字节 `VROOTKEY`，导致新内核用默认 key 去验 UFS 上的已签名 root policy 失败，直接硬件复位（无 panic 日志）。
 
 ---
 
-## 六、打包 16K `boot_b` 与双系统 `boot_a`（含 `KPMF` 尾表）
+## 六、一键封口 + 打包（推荐）
 
-使用本仓库脚本一步完成 FAT 更新、`UNXNFAT1` 编码、`boot_b` 与双系统 `boot_a` 打包，并防止漏掉 392 字节 `KPMF` 双系统菜单表：
-
-```bash
-python3 scripts/pack_boot_images.py \
-  --unixnu /path/to/UniXNU \
-  --uefi /path/to/uefi-sheng/Mu_Basecore \
-  --base-fat v13-r2-fat.img \
-  --toml configs/unixnu-v14-16k.toml \
-  --adt kernel-v14.adt \
-  --kernel huanmeng-kernel-v14.macho \
-  --hmac-json huanmeng-kernel-v14.macho.crypto-hmac.json \
-  --gpuaddon huanmeng-gpuaddon-v14.bin \
-  --trustcache huanmeng-trustcache-v14.bin \
-  --boot-ref sheng-huanmeng-16g-455g-v13-r2.img \
-  --dualboot-ref boot_a-dualboot-huanmeng-16g-455g-v13-r2.img \
-  --out-boot-b sheng-huanmeng-16g-455g-v14.img \
-  --out-boot-a boot_a-dualboot-huanmeng-16g-455g-v14.img
-```
-
-打包完成后**必须**运行校验脚本：
+本仓库提供的 `scripts/build_v18_4_images.py` 把「VROOTKEY 替换 → Data UUID 校验 → arm64e HMAC 封口 → ADT 6 条 fixups → gpuaddon/trustcache 重打 → UNXNFAT1 / KShimC4 / KPMF 打包 → 校验」串成单条命令，杜绝漏步：
 
 ```bash
-python3 scripts/verify_boot_images.py \
-  --boot-a boot_a-dualboot-huanmeng-16g-455g-v14.img \
-  --boot-b sheng-huanmeng-16g-455g-v14.img
+python3.12 "$MI6/scripts/build_v18_4_images.py"   --unixnu "$WORKSPACE/UniXNU"   --uefi "$WORKSPACE/uefi-sheng/Mu_Basecore"   --base-fat /path/to/v15-fat.img   --kernel "$WORKSPACE/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/kernel/kernel.macho"   --vroot-from /path/to/huanmeng-kernel-v15.macho   --data-uuid C1A1BED5-0202-4E01-9131-99CA91627DA5   --adt-in /path/to/reference/kernel.macho.adt   --gpuaddon /path/to/reference/huanmeng-gpuaddon.bin   --trustcache /path/to/reference/huanmeng-trustcache.bin   --metal-bundle /path/to/v18-native-metal   --metal-cdhash 18c4cff16f8675e1837b52935b526391556975d9   --toml "$MI6/configs/unixnu-v18.4-16k.toml"   --boot-ref /path/to/sheng-huanmeng-16g-455g-v15.img   --dualboot-ref /path/to/boot_a-dualboot-huanmeng-16g-455g-v15.img   --out-dir ./dist/v18.4
 ```
 
-校验内容：Android v0/v4 头、`kShimC4` 标记、`UNXNFAT1` 载荷、`KPMF` 尾表（`+0x108` 等于 ramdisk 长度）与头字段（`0x8` / `0x1010` / `0x1020`）一致。
+产出：
+- `./dist/v18.4/boot_a-dualboot-huanmeng-16g-455g-v18.4.img`（含 `kShimC4` + 392B `KPMF` 双系统启动器）
+- `./dist/v18.4/sheng-huanmeng-16g-455g-v18.4.img`（独立直启 macOS）
 
----
+脚本会强制断言：
+1. 395 字节 `VROOTKEY` 与 `--vroot-from` 完全一致；
+2. `kernel_sha256`、内嵌 `hmac_sha256` 与 `crypto-hmac.json` 三者一致（`UNIXNU_XNU_ARCH=arm64e` 在 prelink **之后**重封）；
+3. `boot_a` 与 `boot_b` 的 `UNXNFAT1` 长度和 `KPMF+0x108` 严格相等。
 
-## 七、运行时 LaunchDaemon 配置
-
-将以下配置安装到平板 `/Library/LaunchDaemons/`：
-- `configs/com.mi6spro.maxvnodes.plist`：`kern.maxvnodes=98304`
-- `configs/com.mi6spro.tune.plist`：
-  - `kern.unixnu_charge_limit=80`
-  - `kern.unixnu_ufs_ah8=0`（毫秒，`0`=关；`1` 会引发 UFS 超时假死）
-  - `kern.unixnu_wifi_aspm=0`（避免 `awdl`/WCN7850 断流）
-  - `kern.unixnu_wifi_sleep_off=2`
-  - `kern.unixnu_panel_bias_sleep=1`
+刷入与回退见 `docs/FLASH_AND_RECOVERY.md`。

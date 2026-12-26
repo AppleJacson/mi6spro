@@ -1,60 +1,102 @@
-# 当前实机在用安装包（v14 原生 16 KiB）组件清单与补丁应用顺序
+# 当前实机在用版本：`v18.4`（原生 16 KiB）组件清单与配置说明
 
-> 历史版本（v11 4K、v13-r4/r6 16K）保留在文末参考；当前主线为 **`v14`**（原生 16 KiB 页，16GB `sheng`，macOS 27.3 `26C5035r`）。
+> 当前生产/日用主线为 **`v18.4`**（`2026-12-27` 构建并刷入 `boot_a` + `boot_b` 实机验证）。
+> 历史版本（v11 4K、v13、v14、v15 及探索中的 v16/v17）见文末与 `CHANGELOG.md`。
 
-## 1. `v14` 核心底座与源码提交
+---
 
-| 仓库 / 组件 | `v14` 提交 / 版本 | 补丁 / 说明 |
+## 1. `v18.4` 源码提交与二进制哈希
+
+### 本机源码树精确 HEAD
+
+| 仓库 | 分支 | 精确 Commit |
 | :--- | :--- | :--- |
-| `UniXNU` | `f6d2ecbb` | `-fmacro-prefix-map`（`patches/UniXNU/0002-xnu-fmacro-prefix-map.patch`）防止 `__PRELINK_TEXT` 溢出；`GopFramebuffer` 固定 `cbc3217`（PR `#20`） |
-| `GopFramebuffer` | `cbc3217` (PR `#20`) | `bool sheng_display_standby_wait_awake()` 修复 + 跳过休眠态 DPU MMIO；见 `patches/v14/GopFramebuffer-pr20-wait-awake-bool.patch` |
-| `UniXNU-sheng` | `ec3a65f` + `#247` + `#200` + `ShengUfs` `v13-macos-part` | 含 `#250` GPU DCVS 主线阈值、`#251`–`#253` 官方 C++23 / `__PRELINK_TEXT` 修复、`#247` dpWorker 重试、`#200` PMIC SDAM48 正常重启清零、`ShengUfs/RootLayout.h` 绑定 `macos` 分区、`CONFIG_XNU_OWNER_DATA_VOLUME_UUID="C1A1BED5-0202-4E01-9131-99CA91627DA5"`；完整 diff 见 `patches/v14/UniXNU-sheng-v14-16k.patch` |
-| `NativeMetal` | `cb6ca42` + PR `#86` + PR `#83` (`9a951be3`) | 跳过 `#87/#88`；`--pagesize 16384` 签名，332 条预编译 `.nmir3` 桌面着色器缓存，CDHash `39d138f7544d1d7372e231b5196142f7979f5ad7`；diff 见 `patches/v14/NativeMetal-v14-pr83-pr86-on-cb6ca42.patch` |
-| `ShengAudio.driver` | 随 `gpuaddon` 打包 | `audio=4`，`ShengAudio.driver` 编入 `Library/Audio/Plug-Ins/HAL/` |
-| UEFI / Boot | `v12-uefi-kernel-16k.bin` (`4,924,743` B) | 16GB 内存补丁 + 16K 页支持；保留 `kShimC4` 双系统菜单与 392 字节 `KPMF` 尾表 |
+| `UniXNU` | `v18-full-16k` | `b13984ad358ae0dc98e65f9d7ae4f993c7d2d0ea` |
+| `UniXNU-sheng` | `v18-full-16k` | `aaf0e3fe52637394bf95d861836fe2b27d396725` |
+| `NativeMetal` | `v18-full-16k` | `635fdae29b1cb46f6d29cb2a75a733f9ffcf94fb` |
 
-## 2. `v14` 关键配置与修复
+### 各核心组件及子模块版本
 
-- **启动参数**：`configs/unixnu-v14-16k.toml`（沿用 `r6` 稳定参数）：
-  - 保留：`vm_compression_limit=163840`（16K × 163840 = 2.5 GiB，防止 16GB 机型 `vm_kern.c:3241` panic）、`aks-sls=3`、`dpu-scanout=2`、`cpufreq=4`、`gpu-dcvs=1`、`gpu-power=9`、`audio=4`、`wifi=5`、`bluetooth=1`、`ca-triple-buffer=1`、`uefi-watchdog=1`。
-  - 关闭 / 不启用：`platform-sleep=1`、`disp-standby=3`、`awdl=1`、`als=2`、`dpu-ubwc=2`、`dp=3`、`aks-data-identity=2`、`dyld-align16k=1`、`ca-free-wakeup=1`。
-- **ADT (`kernel.macho.adt`)**：
-  - 保留 16GB 窗口 `darwinboot-memory-size = 0x340000000`（`3` 个窗口）。
-  - 通过 `scripts/patch_chosen_text_fixups.py` 或 `scripts/patch_adt.py --apply-text-fixups` 写入 4 条 `/chosen/text-fixups`：
-    1. `dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5`（8-bit BGRA 扫描）
-    2. `dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a`（AirPlay Metal GPU 克隆）
-    3. `appstoreagent,6d3388,412a009021801f91,c12a009021803391`（Mac App Store 跨容器识别）
-    4. `dyld_shared_cache_arm64e.11,7389ac4,cbce2794,7bd32294`（`AppPredictionClient` 修复 `Apps.app` 列表）
-  - **不要**注入 `SupportsSiriKey`（避免 `hiservices-xpcservice` 崩溃限流）。
-- **运行时 LaunchDaemon**：
-  - `configs/com.mi6spro.maxvnodes.plist`：`kern.maxvnodes=98304`（16GB 放宽 vnode 上限）。
-  - `configs/com.mi6spro.tune.plist`：
-    - `kern.unixnu_charge_limit=80`
-    - `kern.unixnu_ufs_ah8=0`（**注意单位是毫秒**，`1` 表示 1ms 自动休眠，会导致 UFS 33k 次休眠 / 229 次超时 / 619ms 延迟与假死；设为 `0` 关闭）
-    - `kern.unixnu_wifi_aspm=0`（避免 WCN7850 `en0` 全连接 `retransmission timeout drop`）
-    - `kern.unixnu_wifi_sleep_off=2`（待机断电保留）
-    - `kern.unixnu_panel_bias_sleep=1`
+| 组件 | Commit / 版本 | 说明 |
+| :--- | :--- | :--- |
+| `UniXNU` 内核主体 | `b13984ad`（上游 `ef97191f` + 39 个提交合并） | 含 #435 8 个 arm64e 通用补丁、#435 之后的 `__NATIVE_RODATA`/SMBFS prelink、#441 `TouchCoalesce`、#442 `sched-daemon-ecore`、#444 `icon-cache` 语义哈希、**#438 `IOServicePM` active/thunk 修复** |
+| `UniXNU-sheng` 平台层 | `aaf0e3fe`（上游 `82b9ecf` 全量 80 提交 + 本机补丁） | 含 QcomCamera / Virtual UVC、QcomDwc3 USB-C/DP 修复、AKS keybag 支持、#279 `dpu-vblank`、#291 MDP MMIO 排空、#273 麦克风 2ms 默认、`#260` 蓝牙休眠电源、`#261` Wi-Fi 802.1X、`#262` `awdl_dp_mode` sysctl、`#294` WillSleep 充电温控、`#325` PCIe0 GCC sleep vote、`#323` 电池/快充/refkey、`#326` 显示旋转/加速度计/虚拟键盘 |
+| `Adreno740` | `372f906` | `f24b2ab`（含 #41–#45）+ `#46`（coherent 显示唤醒延长等待）+ `#35`（dropViews 释放泄漏） |
+| `GopFramebuffer` | `68d383b` | 上游 `main` `94af491`（含 #22–#30：CursorPlane、4 层前端、VBlank CoarseOvershoot 修复）+ `#21`（`disp-standby` 门控时钟保护 MDP MMIO） |
+| `NativeMetal` | `635fdae` | 基于 v15 稳版 `6620131`（含 `#129` 双平面 YCbCr GPU CSC、并行编译等）+ `#122`（workgroup barrier 不退出，缓存 tag `v122-barrier1`）+ `#134`（FMA 走 VALU `ir3_nosalu`）+ `#136`（PM4 scratch 延迟分配） |
+| `Ath12kWifi` | `b087314` | 含 `#24`（802.1X Enterprise + 外部 EAP/PMK）、`#25`（AWDL ROC pre-launch/跨 5GHz）、`#26`（STA ROC backoff）、`#27`（WCN7850 省电 group peer 恢复） |
+| `QcomIris` | `3944d59` | 含 `#4`（AV1/UBWC stride/IOSurface 释放）和 `#5`（HEVC Main10/420f 编码） |
+| `ShengUfs` | `a097c09` | `RootLayout.h` 目标分区绑定 **`"macos"`**（双系统专用 512GB 分区） |
+| `AppleKeyStoreState` | `f08daaa` | 上游 DER SEQUENCE / keybag 修复序列 |
+| `DarwinBoot` | `28bf7ae` | 32 MiB 内核物理加载对齐（16K L2 必需） |
+| `uefi-sheng` (UEFI FD) | 16GB 补丁 + 16K DarwinBoot（`4,924,743` B） | 与 `v15` 相同的可用引导头（本机 16GB `window` 已验证） |
 
-## 3. 关键打包流程（避免开不了机 / 丢双系统菜单）
+### 镜像内关键二进制 SHA-256（实机解包校验）
 
-1. 编译内核（`unixnu kernel -D ../UniXNU-sheng --os macos-27.3-26C5035r --local .`）后，应用 `scripts/patch_kernel_vroot_uuid.py`（替换完整 **395 字节** `VROOTKEY` 与 Data UUID），再以 `UNIXNU_XNU_ARCH=arm64e` 运行 `UniXNU/scripts/seal-source-crypto-kernel.py` 生成 `.crypto-hmac.json`。
-2. 编译 `NativeMetal`：`UniXNU/scripts/build-native-metal-plugin.py --target macos27 --pagesize 16384 --source <NativeMetal> --out <dir>`，记录输出 `CDHash`，通过 `scripts/repack_gpuaddon_audio.py`（或 NGPUADD2 合并）写入 `gpuaddon`，并用 `scripts/patch_trustcache.py` / `trust-append-module.py` 追加到 `trustcache`。
-3. 修补 ADT：`scripts/patch_chosen_text_fixups.py`（保留 16GB 窗口，仅更新 `/chosen/text-fixups`）。
-4. 用 `scripts/pack_boot_images.py` 更新 FAT、编码 `UNXNFAT1`、生成单系统 `boot_b` 与双系统 `boot_a`（**必须保留 392 字节 `KPMF` 尾表，且更新 `KPMF+0x108` 为 ramdisk 长度**）。
-5. 用 `scripts/verify_boot_images.py` 校验镜像头、`kShimC4`、`KPMF`、`UNXNFAT1` 大小一致后再 `fastboot boot` / `fastboot flash`。
+| 文件 | 大小 / 说明 | SHA-256（前 16 位或全量） |
+| :--- | :--- | :--- |
+| `kernel.macho` | 原生 16 KiB，完整 VROOTKEY + POST HMAC | `6bfe6f6807f86841dfb1e714bf00e73780a46c8f2d28e078ecd0b38e58edb44c` |
+| `kernel.macho.crypto-hmac.json` | POST HMAC 记录 | `hmac_sha256 = 3a0a7af0835be69133faaa935ff141bab5f092b4920a448df70e0ab8d2726ef7`（`hmac_file_offset = 0x8e5615b`） |
+| `kernel.macho.adt` | 6 条 `text-fixups`，16GB 窗口 | `475a59f61fb88ef1d6c0d2ba48b564c2d2cca2f39b4b460f380028d4f41c2373` |
+| `kernel.macho.gpuaddon` | 含 v18 NativeMetal（417 项） | `0bc4c7b46a67a84ea76c437c1b02685ffec18a70f4842b1ee33dccb2586ef0aa` |
+| `kernel.macho.trustcache` | 追加 v18 CDHash 后的 7 模块 | `9202e371e06b7479d50fa613553eddf528db1d429a7df419ee41c6fe2135b17b` |
+| NativeMetal `CDHash` | 16 KiB 页签名 | `18c4cff16f8675e1837b52935b526391556975d9` |
+| 最终双系统 `boot_a` 镜像 | `129,474,560` B | `321494492eb42cf6ebc3e1ffa55270dea1e3693e72cf55d5fb8d7dceb62bcfc2` |
+| 最终单系统 `boot_b` 镜像 | `78,348,288` B | `3ff7ed6c72183a279db0a734f09c79a1b95c0468f98464c990716e34178571d1` |
 
-## 4. 已验证避坑项
+> 本仓库不上传 `.img` 二进制（不建 Releases），请按 `docs/BUILD_GUIDE.md` 用 `scripts/build_v18_4_images.py` 本地一键生成。
 
-- `als=2`：`ShengFastRpc` 重编程共享 Apps SMMU，导致 `Ath12kWifi` 启动失败。
-- `dpu-ubwc=2`：120Hz 下 `fence_waits` 飙至 88.3%（`7176/8123`），`waits>=8ms` 占 58.4%，明显掉帧。
-- `platform-sleep=1` / `disp-standby=3` / `awdl=1`：在 16K `v13` 上导致运行 3–15 分钟后屏幕冻死、SSH 卡死（`ping` 4.8ms 仍回包），关闭后（`v13-r6`）稳定运行一整晚。
-- `aks-data-identity=2`：生成新 `/private/var/.unixnu-aks-identity-v1`，导致原 iCloud Keychain 与蓝牙 LTK 失效。
-- `NativeMetal#87` (`f00ab65`)：导致 `WindowServer` 126% CPU 与桌面卡死（`#88` 仅修编译）；固定用 `cb6ca42` + `#83` + `#86`。
-- `gpu-ifpc=1` / `kern.unixnu_sleep_psci=1`：易触发 GPU 或集群挂起/看门狗复位进 fastboot。
-- 刷机重启后**先拔掉 USB-C 数据线**再进 macOS，避免 `QcomDwc3Xdci` 枚举冲突。
-- 同步 `VROOTKEY` 必须替换完整 **395 字节**（不要只改前 40 字节）。
+---
 
-## 5. 历史版本记录（v11 / v13）
+## 2. `v18.4` 启动参数与关键配置
 
-- **`v11-clean`（4 KiB + `dyld-align16k=1`）**：早期稳定版，使用 `NativeMetal` `9ab2d5a` + 308/332 `.nmir3` 缓存；本仓库 `configs/unixnu.toml` 为 v11 配置保留。
-- **`v13-r4` / `v13-r6`（原生 16 KiB）**：`v13-r4` 记录见 `docs/v13-16k-verification.md`（当时仍开启 `dpu-ubwc=2`、`disp-standby=3`、`platform-sleep=1`、`awdl=1`、`ufs_ah8=1`、`wifi_aspm=1`，后续排错发现不稳定）；`v13-r6` 关闭上述风险项后稳定一整晚，成为 `v14` 的参数底座。
+配置文件：`configs/unixnu-v18.4-16k.toml`（`args` 字符串长度 **926 字节**，小于 999 字节硬上限）。
+
+与 `v15` 参数基底的差异（全部实测确认）：
+
+| 参数 | 状态 | 作用 / 原因 |
+| :--- | :--- | :--- |
+| `thermal=1 thermal-level=1` | **开启（v18.4 新增）** | 开启 `ThermalLevel.cpp` 的 `AppleSMCSensorDispatcher` 服务（`mTPL` 键），让 macOS 原生 `thermalmonitord` 每秒拉取 SoC 热压力并发布 `com.apple.system.thermalpressurelevel`（`NSProcessInfo.thermalState` 和 `pmset -g therm` 可见）。 |
+| `awdl=1` | 开启 | AirDrop / AWDL 接口启用；配合 Ath12kWifi `#24/#25/#26/#27` 全量补丁。本机 `awdl=1` 单独开可稳定进桌面；**但不要叠加 `wifi_aspm=1` 或 `als=2`**。 |
+| `sched-daemon-ecore=1` | 开启 | `#442` 后台 daemon E 核放置策略，减少后台守护进程抢占 X3 大核发热。 |
+| `vm_compression_limit=163840` | 开启 | 16K 页下压缩池上限 `163840 × 16 KiB = 2.5 GiB`（切勿抄 4K 的 `1048576`，否则 16 GiB 撑爆 `kernel_map`）。 |
+| `cpufreq=4` / `gpu-dcvs=1` / `gpu-power=9` | 开启 | 动态 CPU 调频 + GPU DCVS + 完整 GMU 初始化。 |
+| `vsync=120 vsync-fixed=1 dpu-scanout=2` | 开启 | 保持 120Hz 直接扫描输出。 |
+| `dpu-ubwc=2` | **关闭（勿在命令行开启）** | 16GB 实机实测（v18.2）开启后出现 30 秒看门狗硬复位回 fastboot。 |
+| `als=2` / `orient=1` | **关闭（勿在命令行开启）** | 传感器 FastRPC/Apps SMMU 冲突与加速度计栈风险。 |
+| `aks-keybag=1` / `aks-refkey=1` | **关闭（命令行不开启）** | 切换钥匙串模型/身份会导致现有 Data 的 `apfs_keybag_init` 失败与 `AppleKeyStoreUserClient MACF` 拒绝。 |
+| `disp-standby=3` | **关闭（命令行不开启）** | 当前 `awdl=1` 同开历史上出现过 23–33s 硬重启，不作为默认开启项。 |
+
+### ADT `/chosen/text-fixups`（6 条，v18.4 配置）
+
+由 `scripts/patch_chosen_text_fixups.py` 或 `scripts/build_v18_4_images.py` 自动写入（保留 `/chosen/darwinboot-memory-size = 0x340000000` 16GB 内存窗口）：
+
+1. `dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5`
+2. `dyld_shared_cache_arm64e.03,6fcd28c,3f270071,3f230071`（v18 新增）
+3. `dyld_shared_cache_arm64e.03,6fcd7b4,400900b4,4a000014`（v18 新增）
+4. `dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a`
+5. `appstoreagent,6d3388,412a009021801f91,c12a009021803391`
+6. `dyld_shared_cache_arm64e.11,7389ac4,cbce2794,7bd32294`
+
+> 切勿注入 `SupportsSiriKey`（触发 `hiservices-xpcservice` 崩溃）。
+
+
+### 运行时 LaunchDaemon 与实机设置差异说明
+
+- 仓库中的 `configs/com.mi6spro.tune.plist` 仍保留早期示例（含 `kern.unixnu_charge_limit=80`），**作者实机当前已取消 80% 充电限制**（`kern.unixnu_charge_limit=0`），所以本镜像启动参数里不写 `charge_limit`，如果你安装过该 plist 请自行确认是否需要 80% 保护。
+- 同理 `kern.unixnu_power_mode`：开机默认是 `0`（auto）。想要日常更凉可在「系统设置 → 电池」开启低电量模式或执行 `sudo pmset -b lowpowermode 1`（持久化由 macOS `pmset` 保存，不需要额外 LaunchDaemon）。
+
+---
+
+## 3. 历史踩坑更正（重要）
+
+- **`v16` 全系列失败的真正原因不是补丁冲突**：经过对比 `v15` 构建历史记录，v15 打包时显式执行了 `patch_kernel_vroot_uuid.py` 替换 **完整 395 字节 `VROOTKEY`**，而后续 `v16`、`v16-r2`、`v16-r3`、`v16-fix` 全部遗漏了这一步（内嵌的是占位/默认 key），导致内核校验 UFS root policy 失败直接复位回 fastboot，没有 panic 日志。
+- 一旦补上 395 字节 `VROOTKEY`，原本“被判死刑”的 `Adreno740#45`、`NativeMetal#122`、`UniXNU#438` 等都能正常编译和启动（v18.4 已在包含它们的状态下稳定运行）。
+- 为避免再次漏步骤，本仓库新增 `scripts/build_v18_4_images.py`，将 **VROOTKEY → UUID → HMAC → ADT → gpuaddon → trustcache → 双镜像打包 → 校验** 串成一条不可跳步的流程。
+
+## 4. 历史版本记录
+
+- **`v16.1`**：过渡稳定版（仅 `UniXNU` 主体合并上游 39 个提交，`UniXNU-sheng`/Gop/Adreno/NativeMetal 保持 v15），已验证稳定。
+- **`v15` / `v15-r2`**：首个稳定原生 16K 全驱动底座（`hw.memsize ≈ 15.03 GiB`、455 GiB 存储）。
+- **`v14` / `v13-r6`**：早期 16K 基线（参数见 `docs/v14-16k-verification.md`）。
+- **`v11-clean`**：4 KiB 页 + `dyld-align16k=1` 方案。

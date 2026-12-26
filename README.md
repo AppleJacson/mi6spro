@@ -4,24 +4,33 @@
 
 上游核心底座基于 [`zus12873/unixnu-huanmeng`](https://github.com/zus12873/unixnu-huanmeng)（幻梦整合分支，基于 `UniXNU` 主线）以及 [`KuriyamaMirai08/kShimC4sheng-3OS`](https://github.com/KuriyamaMirai08/kShimC4sheng-3OS) 双系统引导框架。
 
+> **当前主线版本：`v18.4`（原生 16 KiB 页，2026-12-27 实机验证运行）**
+> - 完整同步 `UniXNU`（`upstream/main` 最新 39 个提交）与 `UniXNU-sheng`（`upstream/main` 全部 80 个落后提交）以及多驱动上游 PR；
+> - 原生 Metal 驱动更新至 `635fdae`（含 `#122` barrier 保护 + `#134` FMA VALU 性能优化 + `#136` scratch 优化）；
+> - 开启内核内建 **`AppleSMCSensorDispatcher`（`mTPL`）热压力服务**，macOS 原生 `thermalmonitord` 正式接管系统级热压力；
+> - 默认开启 `awdl=1`（AirDrop 接口，配 Ath12kWifi `#24–#27`），保留 15.03 GB 内存、455 GiB 存储与原版 `kShimC4` 双系统启动器。
+>
+> **快速导航**：[实机效果](#实机达成效果) · [从零编译与打包](docs/BUILD_GUIDE.md) · [组件精确版本](docs/COMPONENT_VERSIONS.md) · [刷机与回退](docs/FLASH_AND_RECOVERY.md) · [v18.4 验证记录](docs/v18.4-verification.md) · [CHANGELOG](CHANGELOG.md)
+>
+> **仓库说明**：按维护约定，本仓库全量托管源码补丁、构建/打包脚本、配置和文档于 `main` 分支，**不提供 Releases、不上传 `.img` 二进制**，镜像请本地一键构建。
+
 ---
 
 ## 实机达成效果
 
-| 项目 | 实机状态（`v14`，原生 16 KiB） |
+| 项目 | 实机状态（`v18.4`，原生 16 KiB） |
 | :--- | :--- |
-| **页面与内存** | 原生 **16 KiB CPU 页**（`hw.pagesize=16384`），16GB 机型完整识别（`hw.memsize=16140632064`，约 `15.03 GB`） |
-| **双系统菜单** | `kShimC4` 图形菜单：第一项 `Android`，第二项 `macOS`（含 392 字节 `KPMF` 尾表） |
-| **磁盘空间** | **`455 GiB`** APFS Data 卷（适配 1TB 机型拆分 512GB 给 macOS） |
-| **图形加速** | 原生 **`NativeMetal`（`cb6ca42` + PR `#83` + `#86`）**，16 KiB 签名 CDHash `39d138f7544d1d7372e231b5196142f7979f5ad7`，含 **332** 条预编译 `.nmir3` 着色器缓存，`direct scanout` 零等待（`waits>=8ms = 0`） |
-| **GPU 调频** | `UniXNU-sheng#250` GPU DCVS 恢复主线 `simple_ondemand` 阈值（85% 顶频、80ms 降频、1.1x 爬升），保留桌面唤醒与温控滞回 |
-| **App 列表修复** | ADT `/chosen/text-fixups` 4/4 全部生效（含 `AppPredictionClient` `dyld_shared_cache_arm64e.11+0x7389ac4`），`Apps.app` 完整显示第三方 App 与 Safari |
-| **存储与内核** | UFS 自动休眠已设为 **`kern.unixnu_ufs_ah8=0`**（单位是毫秒，最大延迟 3ms）；ARMv8 加密 7/7 全开；`vm_compression_limit=163840` 解决 16K 16GB `vm_kern.c:3241` panic |
-| **稳定参数底座** | 沿用实测稳定一整晚的 **`r6`** 参数：关闭 `platform-sleep=1`、`disp-standby=3`、`awdl=1`、`als=2`、`dpu-ubwc=2`、`dp=3`、`aks-data-identity=2` |
-| **音频驱动** | `ShengAudio.driver` + `audio=4`，扬声器正常、`coreaudiod` 0% 占用 |
-| **无线与蓝牙** | Wi-Fi（WCN7850）`st=17 err=0`，**`kern.unixnu_wifi_aspm=0`**（`wifi_sleep_off=2` 待机断电保留）；蓝牙键盘正常、iCloud 正常 |
-| **开机与重启** | 秒进桌面、1 秒自动引导、无刷屏日志；正常重启回双系统菜单（`UniXNU-sheng#200` PMIC SDAM48 清零） |
-| **电源管理** | 短按电源键真休眠（PR #154）、蓝牙/USB 睡眠静默（PR #189/#190）、`panel_bias_sleep=1`、80% 充电保护 |
+| **页面与内存** | 原生 **16 KiB CPU 页**（`hw.pagesize=16384`），完整识别 **`15.03 GiB`**（`hw.memsize = 16,139,501,568`） |
+| **双系统菜单** | 原版 `kShimC4` 图形启动器：`boot_a` 双系统（Android / macOS）+ `boot_b` 独立直启 macOS（含 392 字节 `KPMF` 尾表） |
+| **磁盘空间** | **`455 GiB`** APFS Data 卷（适配 1TB 机型拆分 512GB 给 `macos` 分区） |
+| **内核底座** | 完整合并 `UniXNU` `upstream/main`（39 个提交，含 #435 8 个 arm64e 内核修复）+ `#438`、`#441`、`#442`（E 核 daemon 调度）、`#444` |
+| **平台驱动** | `UniXNU-sheng` 合并 `upstream/main` 80 个提交 + `#260/#261/#262/#294/#323/#325/#326`（含 PCIe0 休眠供电 `#325`、麦克风 2ms 默认 `#273`、#291 MMIO 排空、802.1X、旋转/虚拟键盘代码） |
+| **图形加速** | `Adreno740`（`#41`–`#46` + `#35`）+ `GopFramebuffer`（`#21`–`#30`）+ 重编 **NativeMetal `635fdae`**（`#129` YCbCr GPU CSC、`#122/#134/#136`、16 KiB 签名 CDHash `18c4cff16f8675e1837b52935b526391556975d9`、332 条 `.nmir3` 缓存），`Metal 3` 正常工作 |
+| **无线与视频** | Ath12kWifi `#24`（802.1X）/`#25`/`#26`/`#27` + **`awdl=1`**（AirDrop 接口开启）；QcomIris `#4`（AV1）与 `#5`（HEVC 编码） |
+| **App 列表修复** | ADT `/chosen/text-fixups` **6/6** 全部生效（含 `AppPredictionClient`），保留 `darwinboot-memory-size = 0x340000000` 16GB 窗口 |
+| **热压力管理** | **开启 `thermal=1 thermal-level=1`**：内核 `ThermalLevel.cpp` 模拟 `AppleSMCSensorDispatcher`（`mTPL`）向 macOS `thermalmonitord` 提供热压力，`pmset -g therm` 与 `NSProcessInfo.thermalState` 实时可见；低电量模式（`pmset lowpowermode 1`）实测降温 8–18°C |
+| **稳定默认参数** | 关闭已证冲突的默认运行项：`dpu-ubwc=2`、`als=2`、`disp-standby=3`、`aks-keybag=1` / `aks-refkey=1`、`ufs_ah8=1`、`wifi_aspm=1`（相关代码仍编在内核里，可用参数手动 A/B） |
+| **音频 / Wi-Fi / 蓝牙** | 外放正常（`audio=4`），Wi-Fi `WCN7850` 与蓝牙键盘正常，`kern.unixnu_wifi_aspm=0` 保持稳定 |
 
 ---
 
@@ -72,8 +81,8 @@
 - **解法**：安装 [com.mi6spro.maxvnodes.plist](configs/com.mi6spro.maxvnodes.plist) 到 `/Library/LaunchDaemons/`（开机一次性执行 `sysctl -w kern.maxvnodes=98304`，不常驻）；实测开机后 `num_vnodes` 可达 8 万以上，不再卡死。
 
 ### 11. 网易云音乐 3.1.15 / WorkBuddy 等 Chromium(CEF/V8) 应用启动即崩（`SIGTRAP`，`x1=0x4000`）
-- **原因**：新版 V8 `ThreadIsolation` 硬断言动态库基址 16 KiB 对齐；骁龙 8 Gen 2 MMU 只支持 4 KiB/64 KiB 粒度，无法切换为真 16 KiB 页。
-- **解法**：内核已自带 `macos-dyld-16k-image-alignment.patch`（拦截 dyld 的 `mach_vm_allocate` trap，把镜像基址按 16 KiB 对齐，不改 `getpagesize()`），只需在 [configs/unixnu.toml](configs/unixnu.toml) 的启动参数加入 `dyld-align16k=1`。实测网易云 3.1.15 可正常运行。仍有仅检查 `getpagesize()==16384` 的软件不受益。
+- **原因（4K 时代）**：新版 V8 `ThreadIsolation` 硬断言动态库基址 16 KiB 对齐；4K 页内核下通过 dyld 对齐垫片解决。自 `v13` 起本机已切换为**原生 16 KiB 页**（`hw.pagesize=16384`），不再需要该垫片。
+- **解法**：内核已自带 `macos-dyld-16k-image-alignment.patch`（拦截 dyld 的 `mach_vm_allocate` trap，把镜像基址按 16 KiB 对齐，不改 `getpagesize()`），4K 方案可在 `unixnu.toml` 启动参数加入 `dyld-align16k=1`（存档见 `configs/unixnu.toml`）。当前原生 16K 内核（`v13`–`v18.4`）天然满足该对齐要求。
 
 ### 12. 把第三方 v9 包的用户态组件嫁接到你自己的稳定内核上
 - 直接刷别人打的整包会丢 `VROOTKEY`/Data UUID、覆盖 `unixnu.toml` 与 ADT，开机必挂。正确做法：保留自己的内核/ADT/toml，只用 [merge_gpuaddon_extras.py](scripts/merge_gpuaddon_extras.py) 合并对方 `gpuaddon` 里的新增组件（自动剔除旧 m2v ShaderCache plist）并取 `trustcache` 并集。
@@ -91,6 +100,21 @@
   2. 安装 [com.mi6spro.tune.plist](configs/com.mi6spro.tune.plist) 到 `/Library/LaunchDaemons/`，开机自动启用 `kern.unixnu_panel_bias_sleep=1`（熄屏断面板偏置电）、`kern.unixnu_wifi_sleep_off=2`（Wi-Fi MHI M3）、`kern.unixnu_charge_limit=80`；**`kern.unixnu_ufs_ah8=0`**（设 `1` 实为 1ms 自动休眠，会导致 7 分钟 3.3 万次休眠 / 229 次超时 / 桌面假死）；**`kern.unixnu_wifi_aspm=0`**（避免与 `awdl` 并发时 `en0` 全连接 `retransmission timeout drop`）；
   3. **避坑**：切勿开启 `kern.unixnu_sleep_psci=1`（易触发 SM8550 集群挂起看门狗复位进 fastboot）或 `gpu-ifpc=1`（易在桌面首次合成时挂死 GPU）；同步 `VROOTKEY` 时务必复制完整 **395 字节** `_verified_root_key` 公钥块。
 
+### 15. 最大教训：v16 全系列“无报错回 Fastboot”的真凶是漏换 395 字节 `VROOTKEY`
+- **现象**：从 `v16` 到 `v16-fix`、早期 `v17`，每次刷入都是进度条出不来或读几秒直接退回 Fastboot，`/Library/Logs/DiagnosticReports` 里一个 panic 文件都没有。之前一度误判为 `Adreno740#45`、`NativeMetal#122` 或 `#438` 不兼容。
+- **真正根因**：反重力在 `v15` 构建时手动把参考内核的 **395 字节 `VROOTKEY`（`_verified_root_key`）** 拷进了新内核，而后续 `v16` 系列的打包命令**全部漏掉了这一步**！内核因此使用默认占位公钥校验平板 UFS 上签名的 root policy，认证失败直接硬件复位。
+- **实证**：补齐 395 字节 `VROOTKEY` 后，`v18` 把之前所有“被判死刑”的 `#45`、`#122`、`#438` 连同 80+39 个上游提交全部合进去，依然稳定运行（`v18.4` 实机在用）。
+- **根治工具**：使用本仓库的 [build_v18_4_images.py](scripts/build_v18_4_images.py)，把 VROOTKEY、UUID、HMAC（`UNIXNU_XNU_ARCH=arm64e`）全部做成强制断言步骤。
+
+### 16. 电源与热管理（`v18.4`）与常见 sysctl 误区
+- **macOS 热压力服务已内建**：`UniXNU-sheng/package/ThermalLevel.cpp` 本身就实现了和一加 `erhai-thermald` 等价的 `AppleSMCSensorDispatcher`（`mTPL`）+ IOPMrootDomain 热压力上报，只是默认关。`v18.4` 启动参数加上 `thermal=1 thermal-level=1` 即激活 `thermalmonitord`。
+- **低电量模式直接联动驱动 LPM**：执行 `sudo pmset -b lowpowermode 1`（电池低电量模式）即可触发 `kIOPMSettingSilentRunningKey` → `ShengPowerPolicy` → 驱动低功耗模式（CPU d1≤1.6GHz / X3≤1.8GHz、关 turbo、GPU ≤475MHz、关 `display_wake`、Wi-Fi 进 PS）。实机运行抖音时开启后 CPU 温度快速下降约 8–18°C。
+- **频率监控口径**：高通 LMh 启用时，`kern.unixnu_cpufreq` 的 **`vote_khz` 才是软件请求的 OPP 频率**，`state_khz`（`0x20` 寄存器）是 LMh 硬件允许的上限——部分监控工具显示 `state_khz` 会偏高。
+- **参数单位陷阱**：
+  - `kern.unixnu_ufs_ah8` 单位是**毫秒**，写 `1` 是 1ms 休眠，会引发 UFS 超时风暴（保持 `0`）；
+  - `kern.unixnu_sleep_psci` 是 **PSCI 原始状态码**（只支持 `0` 或 `0x40000004`），**千万不要写 `1`**；
+  - `platform-sleep` 在内核 `PE_builtin_boot_args` 内建默认是 `=1`，若不想让它自动休眠，需要在 `unixnu.toml` 里**显式写 `platform-sleep=0`**（不写不会关）。
+
 ### 14. 原生 16K (`v13` → `v14`) 踩坑与稳定底座
 - **16K `vm_compression_limit`**：4K 的 `1048576` 在 16K 页下等于 16 GiB 会撑爆 `kernel_map`（`vm_kern.c:3241` panic），必须设为 **`163840`**（2.5 GiB）。
 - **`Apps.app` 缺失用户 App 与 Safari**：需要更新 ADT `/chosen/text-fixups` 补齐 3 条新补丁（含 `AppPredictionClient` `dyld_shared_cache_arm64e.11+0x7389ac4`），同时保留 16GB `darwinboot-memory-size = 0x340000000`。
@@ -106,55 +130,62 @@
 
 ```text
 mi6spro/
-├── README.md                                  # 本说明文档
+├── README.md                                  # 本说明文档（当前主线 v18.4）
+├── CHANGELOG.md                               # 版本变更记录
 ├── configs/
-│   ├── unixnu-v14-16k.toml                    # v14 原生 16K 稳定参数（r6 底座）
-│   ├── unixnu-v13-r4-16k.toml                 # v13-r4 历史参数（含已禁用项，仅存档）
-│   ├── unixnu.toml                            # v11 4K 配置（历史存档）
+│   ├── unixnu-v18.4-16k.toml                  # 当前实机 v18.4 启动配置（含 thermal-level=1、awdl=1）
+│   ├── unixnu-v14-16k.toml                    # v14 历史配置
 │   ├── com.mi6spro.maxvnodes.plist            # 开机把 kern.maxvnodes 提到 98304
-│   └── com.mi6spro.tune.plist                 # 开机省电参数与 80% 充电保护（ufs_ah8=0, wifi_aspm=0）
+│   └── com.mi6spro.tune.plist                 # 开机省电参数（ufs_ah8=0, wifi_aspm=0 等）
 ├── docs/
-│   ├── COMPONENT_VERSIONS.md                  # 当前 v14 组件版本与补丁顺序
-│   ├── BUILD_GUIDE.md                         # 从零编译与打包指南（原生 16K + v14）
-│   ├── FLASH_AND_RECOVERY.md                  # 刷机测试、OTA 升级恢复与回退指南
-│   ├── v14-16k-verification.md                # v14 实机验证与遥测记录
-│   ├── v13-16k-verification.md                # v13-r4 历史验证记录
-│   └── UPSTREAM_TRACKING.md                   # 上游基线、跳过项与 Issue/PR 跟踪
+│   ├── COMPONENT_VERSIONS.md                  # 当前 v18.4 精确源码 commit、子模块 pin 与二进制 SHA256
+│   ├── BUILD_GUIDE.md                         # 从零编译与一键打包指南（v18.4 原生 16K）
+│   ├── FLASH_AND_RECOVERY.md                  # 刷机测试、prev_log 诊断日志提取与回退指南
+│   ├── UPSTREAM_TRACKING.md                   # 上游基线、Open PR 合入状态与避坑清单
+│   ├── v18.4-verification.md                  # v18.4 实机验证与电源/温控对比记录
+│   ├── v14-16k-verification.md                # v14 历史验证记录
+│   └── v13-16k-verification.md                # v13-r4 历史验证记录
 ├── patches/
-│   ├── v14/
-│   │   ├── UniXNU-sheng-v14-16k.patch         # #247/#200/#250-#253 + macos 分区 diff
-│   │   ├── NativeMetal-v14-pr83-pr86-on-cb6ca42.patch
-│   │   └── GopFramebuffer-pr20-wait-awake-bool.patch
-│   ├── ShengUfs/                              # 0001 macos 分区、0002 PR #18（历史）
-│   ├── UniXNU/                                # 0001–0007（历史 4K 及通用补丁）
-│   ├── Ath12kWifi/ ArmCpu/ GopFramebuffer/ RamBlock/ NativeMetal/
-│   ├── UniXNU-sheng/                          # v11 时期补丁存档
-│   └── kShimC4sheng-3OS/
-│       └── 0001-make-boot-label-macos.patch
+│   ├── v18.4/                                 # 当前 v18.4 全套源码差分补丁 + submodule-pins.json（已过干净 apply 测试）
+│   │   ├── UniXNU-upstream-to-v18.4.patch
+│   │   ├── UniXNU-sheng-upstream-to-v18.4.patch
+│   │   ├── NativeMetal-349bfcf-to-v18.4.patch
+│   │   ├── Adreno740-main-to-v18.4.patch
+│   │   ├── GopFramebuffer-main-to-v18.4.patch
+│   │   ├── Ath12kWifi-main-to-v18.4.patch
+│   │   ├── submodule-pins.json
+│   │   └── README.md
+│   ├── v14/                                   # v14 历史补丁
+│   └── ...                                    # 早期 ShengUfs / UniXNU / kShimC4 等通用历史补丁
 └── scripts/
-    ├── patch_chosen_text_fixups.py            # 无损更新 /chosen/text-fixups（4 条含 AppPredictionClient）
-    ├── patch_adt.py                           # 注入 insecure_hpr=1、芯片名，支持 --apply-text-fixups
-    ├── patch_kernel_vroot_uuid.py             # 修补 395B VROOTKEY 与 APFS Data UUID
+    ├── apply_v18_4_sources.py                 # 一键检查/应用 v18.4 源码补丁并 checkout 子模块 commit
+    ├── build_v18_4_images.py                  # 端到端打包（强制 VROOTKEY/UUID/HMAC/6 条 fixup/双镜像，防漏步）
+    ├── patch_kernel_vroot_uuid.py             # 修补完整 395B VROOTKEY 与 APFS Data UUID
+    ├── patch_chosen_text_fixups.py            # 无损更新 /chosen/text-fixups（默认 6 条 v18.4 配置）
+    ├── patch_adt.py                           # 注入 insecure_hpr=1、芯片名，支持 text-fixups
     ├── patch_trustcache.py                    # 向 trustcache 写入新驱动 CDHash
-    ├── pack_boot_images.py                    # 打包 v14 boot_b 与含 KPMF 尾表的双系统 boot_a
+    ├── pack_boot_images.py                    # 打包 boot_b 与含 392B KPMF 尾表的双系统 boot_a
     ├── verify_boot_images.py                  # 校验 KShimC4 / KPMF / UNXNFAT1 / 头字段一致性
+    ├── repack_gpuaddon_audio.py               # 替换 NGPUADD2 中的 Metal/Audio 驱动
     ├── merge_gpuaddon_extras.py               # 裁剪 gpuaddon 旧条目 + 合并 trustcache
-    ├── patch_uefi_16gb.py                     # 修复 kShimC 下 16GB 内存检测
-    └── repack_gpuaddon_audio.py               # 替换 NGPUADD2 中的 Metal/Audio 驱动
+    └── patch_uefi_16gb.py                     # 修复 kShimC 下 16GB 内存检测
 ```
 
 ---
 
-## 已知硬件限制（上游现状）
+## 已知硬件限制（当前 `v18.4` 实机状态）
 
-- **前后摄像头**：上游近期已合入 SM8550 `QcomCamera`（`#255`）与 Virtual UVC 1.1（`#258`，`cam=1` 门控），但配套的 `UniXNU#409`（`arm_vm_init` 映射 `__NATIVE_RODATA`）尚在审核，`v14` 为稳妥暂未合入摄像头栈；目前内置摄像头不可用（可外接免驱 UVC USB-C 摄像头）。
-- **Electron / Chromium 视频**：抖音看视频花屏、B 站 `Helper (GPU)` 卡内核 `U` 态，已向 `UniXNU/NativeMetal#90` 反馈跟踪。
-- **陀螺仪自动旋转**：macOS 本身无平板自动旋屏框架且未桥接陀螺仪，建议固定横屏使用。
-- **架构提醒**：本机运行原生 **ARM64 (`arm64e`)** 版 macOS，安装软件请直接下载 **Apple Silicon / M 系列 / Universal** 版本。
+- **麦克风录音自检未通过**：外放正常；内核虽已合入麦克风默认 2ms 周期（`#273`），但本机 ADSP capture 自检仍报 `status=2`（`capture: st=-12`），麦克风输入暂不可用。
+- **前后摄像头**：上游摄像头源码（`QcomCamera` / Virtual UVC）和 `__NATIVE_RODATA` 修复已在 `v18.4` 编进内核，但默认参数未开启 `cam=1`（未经实机成像调优，暂不建议开启）。
+- **陀螺仪自动旋转**：`#326` 的加速度计与旋转代码已编进内核，但 `als` / `orient` 默认关闭（避开传感器 FastRPC 冲突），日常固定横屏使用。
+- **真机 60Hz 面板切换**：`vsync=120 vsync-fixed=1` 保持 120Hz；`#301` 的真 60Hz 面板时序未默认合入。
+- **架构提醒**：本机运行原生 **ARM64 (`arm64e`)** 版 macOS，安装软件请下载 **Apple Silicon / M 系列 / Universal** 版本。
 
 ---
 
 ## 致谢
 
-- [`UniXNU`](https://github.com/UniXNU) & [`zus12873/unixnu-huanmeng`](https://github.com/zus12873/unixnu-huanmeng)（原生 Metal、音频、无线及电源管理支持）
+- [`UniXNU`](https://github.com/UniXNU) 各官方仓库（含上游社区贡献者提交的 arm64e 内核修复、电源/休眠、电池温控、Wi-Fi 802.1X、NativeMetal 与 Adreno740/GopFramebuffer 驱动）
+- [`zus12873/unixnu-huanmeng`](https://github.com/zus12873/unixnu-huanmeng)（幻梦，早期原生 Metal 整合、E 核调度、图标缓存与热管理贡献）
+- 同平台电源设计参考：[一加平板 2 Pro `yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos)（低电量模式与热压力桥接思路验证）
 - [`KuriyamaMirai08/kShimC4sheng-3OS`](https://github.com/KuriyamaMirai08/kShimC4sheng-3OS)（`sheng` 图形化多系统引导框架）

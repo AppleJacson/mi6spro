@@ -1,0 +1,17 @@
+{
+  "UniXNU": {
+    "drivers/Adreno740": "372f90621e7fa85d6480f67b73a22c4fc913e736",
+    "drivers/GopFramebuffer": "68d383b69eaca8a66466d2abdc6ea76a95b2e9ec",
+    "drivers/NativeMetal": "635fdae29b1cb46f6d29cb2a75a733f9ffcf94fb",
+    "drivers/AppleKeyStoreState": "f08daaacce161c5eb462c5fc29fc3aded248e1a9",
+    "drivers/ArmDTPlatform": "8491e9868afb0571385a875a9c1a4cb3f0dadd18",
+    "kits/XnuPrelink": "0ac4483f0ae82dda136c6fb831e43ddeb7924c30"
+  },
+  "UniXNU-sheng": {
+    "drivers/Ath12kWifi": "b0873142570443149b80c007ea76120f32184211",
+    "drivers/QcomIris": "3944d594347d39c4723e6fb41ac37018483e13e5",
+    "drivers/QcomDwc3": "61dec8a73bf578217fca406339cb4948a5466fa8",
+    "drivers/QcomCamera": "e84684dd850a3c9e4bd5dd3c1ed680af861c92af",
+    "drivers/ShengUfs": "a097c0905560ecbc1d91f71f7f1dbc09a44f4d8c"
+  }
+}

@@ -1,78 +1,90 @@
-# 刷入、测试与升级恢复指南
-
-> **铁律：任何新打包的镜像，务必先用 `fastboot boot`（内存临时启动）验证无误，再使用 `fastboot flash` 正式写入分区！**
+# 刷入、测试与升级恢复指南（`v18.4`）
 
 ---
 
-## 一、内存临时启动测试（安全无风险）
+## 一、正式刷入与分区说明
 
-将平板重启至 Fastboot 模式后执行：
+- **`boot_a`**：包含 `kShimC4` 图形双系统启动器（`Android` + `macOS`）和 `KPMF` 尾表；平时使用保持活动槽位为 `a`。
+- **`boot_b`**：独立直启 macOS 镜像（不经过 `kShimC4` 外层菜单）。
+- 刷写这两个分区**不会改动** 512 GB 的 `macos` 分区、Android `userdata` 或 `gpt` 分区表。
+
+### 1. 校验与刷写命令
 
 ```bash
+# 校验 KPMF / UNXNFAT1 结构与镜像一致性
+python3 scripts/verify_boot_images.py   --boot-a boot_a-dualboot-huanmeng-16g-455g-v18.4.img   --boot-b sheng-huanmeng-16g-455g-v18.4.img
+
+# 进入 fastboot（Android 下：adb reboot bootloader）
 fastboot reboot-bootloader
 sleep 8
-fastboot boot boot_a-dualboot-huanmeng-16g-455g-v14.img
-```
 
-验证清单：
-- [ ] 双系统菜单正常显示 `Android` 与 `macOS`
-- [ ] 选择 `macOS` 后约 1 秒自动进入桌面（无 12 分钟黑屏等待）
-- [ ] 「关于本机」内存显示 ~`15.03 GB`、芯片显示 `Qualcomm Snapdragon 8 Gen 2`
-- [ ] 磁盘容量与预设一致（512GB 分区约 `455 GiB`）
-- [ ] 扬声器有声音、Wi-Fi 正常、蓝牙/键盘正常、iCloud 正常
-- [ ]（v14）`Apps.app` 列表完整显示第三方 App 与 Safari（4/4 `text-fixups` 生效）
-- [ ] 在 macOS 中点击「重新启动」能回到双系统菜单，而不是直接掉进 Fastboot
-- [ ] 建议刷完重启后**先拔掉连接电脑的 USB-C 线**再进 macOS，避免 `QcomDwc3Xdci` 开机枚举卡死
-
----
-
-## 二、正式刷入分区
-
-确认临时启动完全正常后，再刷入 `boot_a`（默认双系统槽位）和 `boot_b`（单系统备用槽位）：
-
-```bash
-# 检查当前槽位（一般为 a）
-fastboot getvar current-slot
-
-# 刷入双系统引导到 boot_a，单系统备用引导到 boot_b（v14）
-fastboot flash boot_a boot_a-dualboot-huanmeng-16g-455g-v14.img
-fastboot flash boot_b sheng-huanmeng-16g-455g-v14.img
+# 正式刷入（boot_a 双系统 + boot_b 直启）
+fastboot flash boot_a boot_a-dualboot-huanmeng-16g-455g-v18.4.img
+fastboot flash boot_b sheng-huanmeng-16g-455g-v18.4.img
+fastboot set_active a
 fastboot reboot
 ```
 
-### 当前版本镜像校验（v14，2026-12-21）
-- `boot_a-dualboot-huanmeng-16g-455g-v14.img`（`128,356,352` B）
-  - SHA256：`fd22e21623f552a2a778f20d5228d39569c574b7b63c792d6fc308b2789f3ea7`
-- `sheng-huanmeng-16g-455g-v14.img`（`77,230,080` B）
-  - SHA256：`ad6850710683e5a78dc5c253e0fa0aa0f2405fb7b6d253eb90734af94b38d6bf`
-- 刷前可用 `python3 scripts/verify_boot_images.py --boot-a ... --boot-b ...` 复核 `KPMF` 双系统表与 `UNXNFAT1` 一致性。
+### 2. `v18.4` 实机镜像哈希（本地自打包复核）
 
-> **重要提示**：
-> - 更新引导镜像后，开机选 `macOS` 时**直接选第一项 `Boot`**（或等待 1 秒自动引导）即可，**不要**选第二项 `Initialize macOS Data and boot`，否则会清空重构 macOS 的 Data 卷。
-> - `boot_a` / `boot_b`（192 MB）仅存放引导与内核驱动，**不会影响**你硬盘上 512GB 的 `macos` 分区和安卓 `userdata` 分区。
+| 文件 | 大小（字节） | SHA-256 |
+| :--- | :--- | :--- |
+| `boot_a-dualboot-huanmeng-16g-455g-v18.4.img` | `129,474,560` | `321494492eb42cf6ebc3e1ffa55270dea1e3693e72cf55d5fb8d7dceb62bcfc2` |
+| `sheng-huanmeng-16g-455g-v18.4.img` | `78,348,288` | `3ff7ed6c72183a279db0a734f09c79a1b95c0468f98464c990716e34178571d1` |
 
----
-
-## 三、澎湃 OS 系统更新（如升级澎湃 OS 4）后的恢复方法
-
-1. **升级方式注意**：
-   - 可以使用系统内 **OTA 更新** 或卡刷完整包；
-   - **切勿**使用电脑线刷并勾选 `flash_all`（全清脚本会破坏分区表并抹掉 `macos` 分区）。
-2. **OTA 更新后的现象**：
-   - OTA 会把新版本安卓 `boot` 刷入另一个槽位并切换默认启动槽位，开机将暂时直接进入新版澎湃 OS，双系统菜单暂时消失；
-   - **你 512GB 的 `macos` 分区和数据仍然完整保留在硬盘上**。
-3. **1 分钟无损恢复双系统**：
-   - 从新版澎湃 OS 卡刷包/线刷包中提取出新的原厂 `boot.img`；
-   - 使用 `kShimC4sheng-3OS/packer/make_boot.py` 将**新版安卓 `boot.img`** 与**现成的单系统 macOS 镜像 `sheng-huanmeng-*.img`** 重新合成为新的双系统 `boot_a`；
-   - 刷入当前活动槽位即可恢复双系统菜单，macOS 内部数据、软件和驱动全部原封不动。
+> 注意：因为 FAT 卷序列号与文件写入时间戳随打包时间变化，你本地重打出来的 `.img` 整包 SHA256 与上表会不同（内部 `kernel.macho` / `unixnu.toml` 等载荷会一致），以 `verify_boot_images.py` 结构校验为准。
+> 本仓库按约定不发布 Releases、不上传 `.img` 文件。
 
 ---
 
-## 四、恢复纯原厂安卓（卸载双系统菜单）
+## 二、出问题时的回退方法
 
-如需退回纯原厂安卓单系统启动，只需刷回你备份的原厂 `boot_a-stock.img`：
+任何时候遇到「进度条后重启回 fastboot」或「进桌面卡死」，**不要慌，系统盘和 Data 分区都还在**，只需回退引导：
 
-```bash
-fastboot flash boot_a boot_a-stock.img
-fastboot reboot
-```
+1. 平板关机后进 fastboot（按住音量减 + 电源键）。
+2. 刷回任意一份你验证过稳定的旧版双系统 + 直启镜像（例如 `v18.3` 或 `v16.1`）：
+   ```bash
+   fastboot flash boot_a boot_a-dualboot-旧稳定版.img
+   fastboot flash boot_b sheng-huanmeng-旧稳定版.img
+   fastboot set_active a
+   fastboot reboot
+   ```
+
+> **菜单里不要误点 `Initialize macOS Data and boot`**：正常进系统永远选 `Boot`（或等自动倒计时），第二项是格式化重建 Data 用的。
+
+---
+
+## 三、如何读取上次静默重启前的内核日志（无 panic 文件时）
+
+遇到「进桌面 30 秒左右直接回 fastboot、/Library/Logs/DiagnosticReports 为空」时，内核的内置 UFS 日志环其实还在（`BootLog.c`）：
+
+1. 用任一能进系统的镜像启动进 macOS（例如回滚到稳定版后进桌面）。
+2. SSH 登录平板，执行：
+   ```bash
+   sudo sh -c 'sysctl -b kern.unixnu_prev_log > /tmp/prev.bin && chmod 644 /tmp/prev.bin'
+   ```
+3. 把 `/tmp/prev.bin` 拷回 Mac（`scp`），在 Mac 上用 `UniXNU-sheng/scripts/read-sheng-log.py` 解码：
+   ```bash
+   python3.12 UniXNU-sheng/scripts/read-sheng-log.py --prev prev.bin --out ./prev-logs
+   ```
+4. 查看输出目录里的 `msgbuf.txt`（内核环形消息）与 `latest.txt`（最后一次日志轮次），本次正是靠它定位到桌面阶段传感器/钥匙串/显示参数组合触发看门狗复位。
+
+---
+
+## 四、刷机后自检清单
+
+- [ ] 双系统图形菜单正常显示 `Android` 与 `macOS`
+- [ ] 进 macOS 后 `sysctl hw.memsize` 约为 `16139501568`（~15.03 GiB），`hw.pagesize = 16384`
+- [ ] `ioreg` /「关于本机」识别 `Adreno 740`、`Metal 3`
+- [ ] `pmset -g therm` 有正常输出（`v18.4` 开启了 `thermal-level=1`）
+- [ ] Wi-Fi 正常、触控正常、蓝牙键盘正常、外放声音正常
+- [ ] 在 macOS 点「重新启动」后回到双系统菜单或正常进系统（`88d599f` 已合入）
+- [ ] 插电高负载发热时可在「系统设置 → 电池」开启低电量模式（`sudo pmset -b lowpowermode 1` 让用电池时自动低功耗）
+
+---
+
+## 五、澎湃 OS OTA 升级后的恢复
+
+1. 使用系统内 OTA 更新或卡刷完整包，**切勿使用 `flash_all`**（全清脚本会破坏分区表并抹掉 `macos` 分区）。
+2. OTA 后安卓 `boot` 会刷入新槽位并切默认槽位，双系统菜单暂时消失，但 `macos` 分区和数据仍完整保留。
+3. 从新澎湃 OS 卡刷包中提取新版原厂 `boot.img`，用 `kShimC4sheng-3OS` 与现有的独立 `sheng-huanmeng-16g-455g-v18.4.img` 重新合成新的 `boot_a` 并刷入即可恢复双系统。
