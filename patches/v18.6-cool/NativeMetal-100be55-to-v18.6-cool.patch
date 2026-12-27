@@ -1,0 +1,449 @@
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index 2297679..dd12ac9 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -295,7 +295,15 @@ bool fsync_fd(int fd) {
+ #if defined(F_FULLFSYNC) && (!defined(__APPLE__) || (defined(TARGET_OS_OSX) && TARGET_OS_OSX))
+     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
+ #endif
+-    return ::fsync(fd) == 0;
++    if (::fsync(fd) == 0) return true;
++#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
++    // The WebKit GPU sandbox can allow writes and rename but deny sync.
++    // Only this disposable cache tolerates that denial. A partial entry
++    // after a crash will fail the length or digest check on load.
++    return errno == EPERM;
++#else
++    return false;
++#endif
+ }
+ 
+ bool is_metal_sandbox_cache_dir(const char *cache_dir) {
+@@ -585,6 +593,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
+     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
+     put_u32(buf, req->global_addr_buffer_mask);
++    if (req->global_addr_buffer_mask != 0u) put_u8(buf, 1u); // v504: RO GlobalAddr ACCESS_CAN_REORDER
+     if (req->ubo_spec_count > NM_AIR_MAX_UBO_DIV_SPECS) {
+         return NM_AIR_ERR_INVALID_ARGUMENT;
+     }
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 2c8ed34..6768d23 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -5527,7 +5527,13 @@ private:
+         if (ptr.kind == PtrKind::GlobalAddr) {
+             nir_def *addr = effective_global_va(ptr);
+             const uint32_t elem_bytes = std::max(1u, load_bs / 8u);
+-            const enum gl_access_qualifier gacc = ptr.is_constant_space
++            const bool is_ro_direct_ga =
++                !ptr.is_promoted_tp_argbuf && ptr.metal_index < 31u &&
++                ((opts_.global_addr_buffer_mask & (1u << ptr.metal_index)) != 0u) &&
++                (!(ptr.access & NM_AIR_ACCESS_WRITE)) &&
++                (!module_has_device_writes_ ||
++                 ((cfg_ro_direct_dev_mask_ & (1u << ptr.metal_index)) != 0u));
++            const enum gl_access_qualifier gacc = (ptr.is_constant_space || is_ro_direct_ga)
+                 ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)
+                 : (!(ptr.access & NM_AIR_ACCESS_WRITE)
+                        ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE)
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 240b59e..c08e16c 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -2651,6 +2651,49 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+                                  : (entry->reqd_workgroup_size[2] ? entry->reqd_workgroup_size[2] : 1u);
+             use_cs_nosalu = (ls0 * ls1 * ls2 == 1u);
+         }
++        if (!use_cs_nosalu) {
++            // Adreno 740/750 SALU (r48..r55) cannot execute cat3 mad.f32 / mad.f16;
++            // compute kernels with FMA-heavy loops (>= 8 fma/mad/fmuladd calls or
++            // >= 16 FAdd/FMul BinOps) thrash SALU with mul+add+(ss)+mov swaps instead
++            // of issuing native vector mad.f32/mad.f16.
++            const nm::air::AirFunction *efn = nullptr;
++            for (const auto &fn : mod.functions) {
++                if (!fn.is_declaration &&
++                    (fn.value_id == entry->func_val_id || fn.name == entry->func_name)) {
++                    efn = &fn;
++                    break;
++                }
++            }
++            if (efn) {
++                uint32_t fma_ops = 0u;
++                for (const auto &bb : efn->blocks) {
++                    for (const auto &ins : bb.insts) {
++                        if (ins.kind == nm::air::InstKind::Call && ins.callee_val_id != 0u) {
++                            const nm::air::AirFunction *cal = mod.lookup_function(ins.callee_val_id);
++                            if (cal && (cal->name.find("fma") != std::string::npos ||
++                                        cal->name.find("mad") != std::string::npos ||
++                                        cal->name.find("fmuladd") != std::string::npos)) {
++                                if (++fma_ops >= 8u) {
++                                    use_cs_nosalu = true;
++                                    break;
++                                }
++                            }
++                        } else if (ins.kind == nm::air::InstKind::BinOp &&
++                                   (ins.opcode == 0u /* Add/FAdd */ || ins.opcode == 2u /* Mul/FMul */)) {
++                            if (++fma_ops >= 16u) {
++                                use_cs_nosalu = true;
++                                break;
++                            }
++                        }
++                    }
++                    if (use_cs_nosalu) break;
++                }
++            }
++        }
++        if (const char *nosalu_env = std::getenv("NM_AIR_CS_NOSALU")) {
++            if (nosalu_env[0] == '1') use_cs_nosalu = true;
++            else if (nosalu_env[0] == '0') use_cs_nosalu = false;
++        }
+     }
+     void *ir3_handle = use_gfx_preamble
+         ? compiler->ir3_gfx
+diff --git a/cpp/air-to-nir/tests/test_cache_sync_macos.cpp b/cpp/air-to-nir/tests/test_cache_sync_macos.cpp
+new file mode 100644
+index 0000000..c928f48
+--- /dev/null
++++ b/cpp/air-to-nir/tests/test_cache_sync_macos.cpp
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Standalone macOS regression. From cpp/air-to-nir run
++// clang++ -std=c++20 -Iinclude -Wl,-dead_strip tests/test_cache_sync_macos.cpp src/mtlb_parser.cpp -o /tmp/cache-sync
++#include <cassert>
++#include <cerrno>
++#include <cstdlib>
++#include <filesystem>
++#include <fcntl.h>
++#include <unistd.h>
++
++static int syncError;
++static int testFsync(int) { errno = syncError; return syncError ? -1 : 0; }
++static int testFcntl(int, int, ...) { errno = EPERM; return -1; }
++
++// Keep the store, digest, close and atomic rename real. Only inject sync failures.
++#define fsync testFsync
++#define fcntl testFcntl
++#include "../src/air_cache.cpp"
++#undef fcntl
++#undef fsync
++const char *nm_air_compiler_revision() { return "cache-sync-test"; }
++
++int main() {
++    namespace fs = std::filesystem;
++    char tmp[] = "/tmp/nm-sync-XXXXXX";
++    assert(mkdtemp(tmp));
++    NmAirCacheKey key{};
++    memset(key.hex, '0', 64);
++    NmAirCompiledShader shader{};
++    uint8_t code[16]{};
++    shader.ir3_bytes = code;
++    shader.ir3_byte_count = shader.reflection.binary_bytes = sizeof(code);
++    shader.reflection.chip_id = NM_AIR_CHIP_ADRENO_740;
++    const auto file = cache_entry_path(tmp, key);
++    for (int error : {EIO, ENOSPC, EACCES, EPERM, 0}) {
++        syncError = error;
++        const auto status = nm_air_cache_store(tmp, &key, &shader);
++        const bool publish = error == 0 || error == EPERM;
++        assert(status == (publish ? NM_AIR_CACHE_STORED : NM_AIR_CACHE_ERR_IO));
++        assert(fs::exists(file) == publish);
++        if (publish) fs::remove(file);
++        assert(fs::is_empty(fs::path(file).parent_path()));
++    }
++    fs::remove_all(tmp);
++}
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index daae07a..4c5f367 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -171,7 +171,11 @@ uint32_t vsc_max_draws_limit(uint32_t chip_id) {
+ bool a740_vsc_promote_enabled() {
+     static const bool enabled = []() {
+         const char *env = std::getenv("NATIVE_METAL_A740_VSC_PROMOTE");
+-        return env && env[0] != '\0' && env[0] != '0';
++        if (env && env[0] != '\0') return env[0] != '0';
++        // On Adreno 740, promote VSC-eligible non-linear tiled/UBWC passes with >= 12 draws
++        // to on-chip GMEM so multi-layer overdraw/blended passes avoid SYSMEM DDR RMW thrashing
++        // (+92% pixel fillrate, zero effect on linear surfaces or small UI passes).
++        return true;
+     }();
+     return enabled;
+ }
+@@ -1551,7 +1555,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> pool_dedup;
+             IbWriter scratch_gw{[] {
+                 IbLimits lim{};
+-                lim.max_dwords_per_ib = 512u;
++                lim.max_dwords_per_ib = 0u; // Defer allocation until the first scratch group.
+                 lim.max_bo_refs_per_ib = 0u;
+                 lim.max_relocs_per_ib = 0u;
+                 lim.max_segments = 1u;
+@@ -1640,6 +1644,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 return off;
+             }
+             NmEmitStatus begin_scratch_group(uint32_t max_dwords, uint32_t budget_dwords) {
++                // Keep one allocation even when a small group precedes a larger one.
++                scratch_gw.reserve_words(512u);
+                 scratch_gw.reset_scratch(chip_id, max_dwords);
+                 NmEmitStatus st = scratch_gw.ensure_budget(budget_dwords, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                 if (st == NM_EMIT_OK) st = scratch_gw.begin_pass(pass_id, true);
+@@ -5956,6 +5962,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             all_persistent_tiled63_1x = any_att && ok && (gmem_active_tiles > 1u);
+                             if (all_persistent_tiled63_1x &&
+                                 ((vsc_eligible_base && vsc_gmem_tiled_1x_enabled() && pass_draw_count >= 4u) ||
++                                 (limits.chip_id == NM_ADRENO740_CHIP_ID && a740_vsc_promote_enabled() &&
++                                  vsc_eligible_base && !post_any_load &&
++                                  pass_draw_count >= a740_vsc_promote_min_draws()) ||
+                                  (limits.chip_id == NM_ADRENO750_CHIP_ID && post_any_clear && !post_any_load) ||
+                                  post_a740_gmem_clear_ubwc)) {
+                                 all_persistent_tiled63_1x = false;
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index 66c9ea1..26c7d8b 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -16041,6 +16041,39 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
+         assert(body_cache_inv >= 1u);
+ 
+         nm_pm4_a740_result_free(&res);
++
++        // Exercise the same per-draw SDS scratch writer with 128- then 320-word limits.
++        cmds = {bp};
++        add_bind(2u, pso1_off, pso1_sz, sds1_va);
++        auto add_state = [&](uint16_t opcode, const auto &payload) {
++            auto [off, size] = push_pod(payload);
++            NmCommandRecord c{};
++            c.opcode = opcode;
++            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++            c.pass_id = 1u;
++            c.payload_offset = off;
++            c.payload_bytes = size;
++            cmds.push_back(c);
++        };
++        NmDepthStencilPayload ds{};
++        ds.depth_test_enable = 1u;
++        ds.depth_compare_func = NM_COMPARE_LESS;
++        add_state(NM_CMD_SET_DEPTH_STENCIL_STATE, ds);
++        const uint32_t constants[4] = {1u, 2u, 3u, 4u};
++        add_state(NM_CMD_SET_GRAPHICS_CONSTANTS, constants);
++        for (int k = 0; k < 16; ++k) add_draw();
++        cmds.push_back(ep);
++        blob = build_batch(as_gen, cmds, ress, {}, {}, pay);
++        assert(nm_pm4_a740_emit_batch(blob.data(), blob.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
++        // add_ib2_in_ib2_sds_patch marks draw-state addresses with bit 31.
++        uint32_t groups = 0u;
++        for (uint32_t i = 0; i < res.ib2_patch_count; ++i) {
++            if (res.ib2_patches[i].ib1_word_offset & 0x80000000u) ++groups;
++        }
++        const char *disable_sds = std::getenv("NATIVE_METAL_DISABLE_PER_DRAW_SDS");
++        const bool disabled = disable_sds && *disable_sds && *disable_sds != '0';
++        assert(groups == (disabled ? 0u : 2u));
++        nm_pm4_a740_result_free(&res);
+     }
+ 
+     std::printf("PASS: test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence\n");
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0cfbf9d..42fd8f6 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -35390,7 +35390,7 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+                 const uint64_t sz = _boundSizes[encSlot]
+                     ? _boundSizes[encSlot]
+                     : ((b->_length > off) ? (b->_length - off) : 0ULL);
+-                if (sz > 134217728ULL) { // > 128 MiB: route to 64-bit GlobalAddr via VA table
++                if (sz > 268435452ULL) { // > 256 MiB - 4B (A7xx FMT6_16_UINT SSBO 27-bit elem limit): route to 64-bit GlobalAddr
+                     largeBufMask |= (1u << slot);
+                 }
+             }
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 1e3beb4..3b7b417 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -3792,8 +3792,9 @@ impl CommandPlan {
+         let mut cur_pass_id = 0u32;
+         let mut cur_pass_unsplittable = false;
+ 
+-        // R16-2 / v412: Packed 16-byte 2-slot MRU cache + `#[cold]` miss path so `ensure_res`
+-        // stays small and avoids out-of-line `pacibsp`/8-reg-spill prologues on hot draws.
++        // R16-2 / v504: 256-slot direct-mapped generation-stamped L1 cache (4 KiB) in
++        // `PrepareScratch` so multi-resource draws (10-25 bound textures/UBOs per draw)
++        // hit in ~2 cycles instead of missing a 2-slot MRU and probing `FxHashMap` 15k+/submit.
+         #[cold]
+         #[inline(never)]
+         fn ensure_res_miss(
+@@ -3810,8 +3811,17 @@ impl CommandPlan {
+             map.insert(key, idx);
+             Ok(idx)
+         }
+-        let mut last_res0: (u64, u32, u32) = (0, 0, 0);
+-        let mut last_res1: (u64, u32, u32) = (0, 0, 0);
++        if scratch.ensure_res_dm.len() != 256 {
++            scratch.ensure_res_dm.resize(256, (0, 0, 0, 0));
++            scratch.ensure_res_gen = 0;
++        }
++        scratch.ensure_res_gen = scratch.ensure_res_gen.wrapping_add(1);
++        if scratch.ensure_res_gen == 0 {
++            scratch.ensure_res_dm.fill((0, 0, 0, 0));
++            scratch.ensure_res_gen = 1;
++        }
++        let ensure_res_dm = &mut scratch.ensure_res_dm;
++        let ensure_res_cur_gen = scratch.ensure_res_gen;
+         let snap_index_opt = match registry {
+             RegistryView::Snap(meta) => Some(&meta.index_by_tok),
+             RegistryView::Live(_) => None,
+@@ -3821,14 +3831,10 @@ impl CommandPlan {
+                               map: &mut crate::FxHashMap<(u64, u32), u32>|
+          -> Result<u32, PlanError> {
+             let key = (tok.id, tok.generation);
+-            if key.0 != 0 {
+-                if last_res0.0 == key.0 && last_res0.1 == key.1 {
+-                    return Ok(last_res0.2);
+-                }
+-                if last_res1.0 == key.0 && last_res1.1 == key.1 {
+-                    core::mem::swap(&mut last_res0, &mut last_res1);
+-                    return Ok(last_res0.2);
+-                }
++            let slot = ((key.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize;
++            let ent = &mut ensure_res_dm[slot];
++            if key.0 != 0 && ent.3 == ensure_res_cur_gen && ent.0 == key.0 && ent.1 == key.1 {
++                return Ok(ent.2);
+             }
+             let lookup_map: &crate::FxHashMap<(u64, u32), u32> = snap_index_opt.unwrap_or(map);
+             let idx = if let Some(&i) = lookup_map.get(&key) {
+@@ -3836,8 +3842,9 @@ impl CommandPlan {
+             } else {
+                 ensure_res_miss(registry_opt, tok, key, resources, map)?
+             };
+-            last_res1 = last_res0;
+-            last_res0 = (key.0, key.1, idx);
++            if key.0 != 0 {
++                *ent = (key.0, key.1, idx, ensure_res_cur_gen);
++            }
+             Ok(idx)
+         };
+ 
+@@ -4513,10 +4520,28 @@ impl CommandPlan {
+         let hoist_att_domains = &mut scratch.hoist_att_domains;
+         let hoist_seen = &mut scratch.hoist_seen;
+         let hoist_targets = &mut scratch.hoist_targets;
+-        let pass_read_synced = &mut scratch.pass_read_synced;
+-        if !pass_read_synced.is_empty() {
+-            pass_read_synced.clear();
+-        }
++        let pass_read_synced_gen = &mut scratch.pass_read_synced_gen;
++        let pass_read_synced_cur_gen = &mut scratch.pass_read_synced_cur_gen;
++        let bump_pass_read_synced = |v: &mut Vec<u32>, cur: &mut u32| {
++            *cur = cur.wrapping_add(1);
++            if *cur == 0 {
++                v.fill(0);
++                *cur = 1;
++            }
++        };
++        let mark_pass_read_synced = |v: &mut Vec<u32>, cur: u32, ridx: u32| -> bool {
++            let i = ridx as usize;
++            if i >= v.len() {
++                v.resize(i + 1, 0);
++            }
++            if v[i] == cur {
++                false
++            } else {
++                v[i] = cur;
++                true
++            }
++        };
++        bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
+         let mut in_concurrent_compute = false;
+         let pending_concurrent_compute = &mut scratch.pending_concurrent_compute;
+         pending_concurrent_compute.clear();
+@@ -4752,9 +4777,7 @@ impl CommandPlan {
+                     cur_pass_id = pass_id;
+                     cur_pass_unsplittable = unsplittable;
+                     cur_pass_vis_buf_size = 0;
+-                    if !pass_read_synced.is_empty() {
+-                        pass_read_synced.clear();
+-                    }
++                    bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
+                     let vis_entry = pass_visibility_for(pass_visibility, pass_id);
+                     let sep_stencil_entry = pass_separate_stencil_for(pass_separate_stencil, pass_id);
+                     let mut pay_off = 0u32;
+@@ -6393,9 +6416,7 @@ impl CommandPlan {
+                     cur_pass_id = 0;
+                     cur_pass_unsplittable = false;
+                     cur_pass_vis_buf_size = 0;
+-                    if !pass_read_synced.is_empty() {
+-                        pass_read_synced.clear();
+-                    }
++                    bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
+                 }
+                 PlannedOp::BindRenderPipeline { pipeline } => {
+                     let (
+@@ -7002,7 +7023,9 @@ impl CommandPlan {
+                     } else {
+                         stage_mask::VERTEX | stage_mask::FRAGMENT
+                     };
+-                    if cur_pass_id == 0 || pass_read_synced.insert((pool.id, pool.generation)) {
++                    if cur_pass_id == 0
++                        || mark_pass_read_synced(pass_read_synced_gen, *pass_read_synced_cur_gen, ridx)
++                    {
+                         emit_barrier_if_needed(
+                             hazards,
+                             &mut commands,
+@@ -7018,9 +7041,7 @@ impl CommandPlan {
+                         let idx = ensure_res(tok, &mut resources, res_index_by_id)?;
+                         ref_indices.push((idx, access));
+                         if (access & ACCESS_WRITE) != 0 {
+-                            if !pass_read_synced.is_empty() {
+-                        pass_read_synced.clear();
+-                    }
++                            bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
+                             emit_barrier_if_needed(
+                                 hazards,
+                                 &mut commands,
+@@ -7030,7 +7051,13 @@ impl CommandPlan {
+                                 bl_stage,
+                                 access,
+                             );
+-                        } else if cur_pass_id == 0 || pass_read_synced.insert((tok.id, tok.generation)) {
++                        } else if cur_pass_id == 0
++                            || mark_pass_read_synced(
++                                pass_read_synced_gen,
++                                *pass_read_synced_cur_gen,
++                                idx,
++                            )
++                        {
+                             emit_barrier_if_needed(
+                                 hazards,
+                                 &mut commands,
+@@ -9076,9 +9103,7 @@ impl CommandPlan {
+                     dst_stages,
+                     res_hints,
+                 } => {
+-                    if !pass_read_synced.is_empty() {
+-                        pass_read_synced.clear();
+-                    }
++                    bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
+                     let mut bflags = base_flags;
+                     if flush_cache {
+                         bflags |= command_flags::REQUIRES_CACHE_FLUSH;
+@@ -9481,7 +9506,10 @@ pub struct PrepareScratch {
+     hoist_att_domains: Vec<(NmResourceToken, crate::resource::AliasDomain)>,
+     hoist_seen: crate::FxHashMap<(u64, u32, u16, u16), usize>,
+     hoist_targets: Vec<(NmResourceToken, u32, u32)>,
+-    pass_read_synced: crate::FxHashSet<(u64, u32)>,
++    ensure_res_dm: Vec<(u64, u32, u32, u32)>,
++    ensure_res_gen: u32,
++    pass_read_synced_gen: Vec<u32>,
++    pass_read_synced_cur_gen: u32,
+     ext2_relocs: Vec<(u32, u64)>,
+     vb_relocs: Vec<(u32, u64, u64)>,
+     ref_indices: Vec<(u32, u32)>,
+@@ -9527,8 +9555,9 @@ impl PrepareScratch {
+             self.hoist_seen.clear();
+         }
+         clear_and_cap(&mut self.hoist_targets);
+-        if !self.pass_read_synced.is_empty() {
+-            self.pass_read_synced.clear();
++        if self.pass_read_synced_gen.capacity() > 4096 {
++            self.pass_read_synced_gen = Vec::new();
++            self.pass_read_synced_cur_gen = 0;
+         }
+         clear_and_cap(&mut self.ext2_relocs);
+         clear_and_cap(&mut self.vb_relocs);

@@ -4,13 +4,12 @@
 
 上游核心底座基于 [`zus12873/unixnu-huanmeng`](https://github.com/zus12873/unixnu-huanmeng)（幻梦整合分支，基于 `UniXNU` 主线）以及 [`KuriyamaMirai08/kShimC4sheng-3OS`](https://github.com/KuriyamaMirai08/kShimC4sheng-3OS) 双系统引导框架。
 
-> **当前主线版本：`v18.4`（原生 16 KiB 页，2026-12-27 实机验证运行）**
-> - 完整同步 `UniXNU`（`upstream/main` 最新 39 个提交）与 `UniXNU-sheng`（`upstream/main` 全部 80 个落后提交）以及多驱动上游 PR；
-> - 原生 Metal 驱动更新至 `635fdae`（含 `#122` barrier 保护 + `#134` FMA VALU 性能优化 + `#136` scratch 优化）；
-> - 开启内核内建 **`AppleSMCSensorDispatcher`（`mTPL`）热压力服务**，macOS 原生 `thermalmonitord` 正式接管系统级热压力；
-> - 默认开启 `awdl=1`（AirDrop 接口，配 Ath12kWifi `#24–#27`），保留 15.03 GB 内存、455 GiB 存储与原版 `kShimC4` 双系统启动器。
+> **当前主线版本：`v18.6-cool`（原生 16 KiB 页，2026-12-27 实机验证运行）**
+> - **修复 120W 小米私有快充（MiPPS）**：恢复 `sheng` 原生 `ShengBattmgr`/`ShengChargeAuth` 属性 ID 表，实测双电荷泵 `ok=1/1`、`svid=2717`、120W 握手满血恢复；
+> - **同步 2026-12-27 上游全量更新**：`Adreno740 #47`、`NativeMetal #137/#138`（`59b5b02`，统一 `air-v3 + pso-v1` 缓存 + A740 片上 GMEM 提速，339 条缓存）、`QcomIris #8`（HEVC 硬解汇报）、`Ath12kWifi #28` + `UniXNU-sheng #328/#329/#332`、`GopFramebuffer #31`、`QcomCamera #1`、`UniXNU #450/#452`；
+> - **深度温控与后台压制**：`ThermalLevel.h` 温控曲线收紧至 CPU `82/88/93°C` / GPU `78/84/90°C`，启动参数开启 `lite=1` + `thermal=1 thermal-level=1` + `sched-daemon-ecore=1`，保留 15.03 GB 内存、455 GiB 存储与原版 `kShimC4` 双系统启动器。
 >
-> **快速导航**：[实机效果](#实机达成效果) · [从零编译与打包](docs/BUILD_GUIDE.md) · [组件精确版本](docs/COMPONENT_VERSIONS.md) · [刷机与回退](docs/FLASH_AND_RECOVERY.md) · [v18.4 验证记录](docs/v18.4-verification.md) · [CHANGELOG](CHANGELOG.md)
+> **快速导航**：[实机效果](#实机达成效果) · [从零编译与打包](docs/BUILD_GUIDE.md) · [组件精确版本](docs/COMPONENT_VERSIONS.md) · [刷机与回退](docs/FLASH_AND_RECOVERY.md) · [v18.6-cool 验证记录](docs/v18.6-cool-verification.md) · [v18.4 验证记录](docs/v18.4-verification.md) · [CHANGELOG](CHANGELOG.md)
 >
 > **仓库说明**：按维护约定，本仓库全量托管源码补丁、构建/打包脚本、配置和文档于 `main` 分支，**不提供 Releases、不上传 `.img` 二进制**，镜像请本地一键构建。
 

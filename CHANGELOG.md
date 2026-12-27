@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-27 — `v18.6-cool`（120W 快充修复 + 上游全量同步 + 紧缩温控与 `lite=1`）
+
+- **120W 小米私有快充修复（`v18.5`）**：定位并修复上游 `4596929` 属性 ID 左移导致的快充失效问题，恢复 `ShengBattmgr` / `ShengChargeAuth` 原生 `sheng` 属性表（保留 USB-C/DP 检测优化与 `limit_due = 0` 保护）；实机 `kern.unixnu_charger_diag` 验证 `svid=2717`、`apdo=120`、`adapter=1`、双电荷泵 `ok=1/1`、输入 ~85.6W / 电池端 ~73.1W 满血恢复。
+- **上游核心驱动与内核同步（`v18.6`）**：
+  - `Adreno740` 升至 `45ebe77`（合入 `#47` recovery replay 切 TTBR0 前确认 ring 0 空闲）。
+  - `NativeMetal` 重编为 `59b5b02`（基于 `#137` 正式版 Turnip YCbCr CSC + UBWC4 unpair + 统一 `air-v3 + pso-v1` 持久化缓存 + `#138` Adreno 740 片上 GMEM 提升，保留 `#134`/`#136`/`#117`/`#100`；16 KiB 签名，339 条缓存，CDHash `f1ec777b37d34e6928a1af2ce86eee791cd19979`）。
+  - `QcomIris` 合入 `#8`（VideoToolbox HEVC Main / Main 10 硬解能力汇报）。
+  - `Ath12kWifi` 合入 `#28` + `UniXNU-sheng` 合入 `#328`（Wi-Fi 扫描完成与缓存更新通知）。
+  - `UniXNU` 合入 `#450` 通用 XNU 12377 补丁与 `#452`（跨容器 APFS 卷暴露与解锁后重启 PowerLog）。
+  - `UniXNU-sheng` 合入 `#332`（`dp=3` 延迟注册外接 DP 直到热插拔）、`#329`（QRTR 方向发布、音频 HAL 拆分、摄像头隐私灯、`system_profiler` 隐藏 VMM、电池健康汇报）及 `GopFramebuffer #31`（旋转能力声明）、`QcomCamera #1`（ISP BT.709 色彩管线）。
+- **深度温控优化（`v18.6-cool`）**：
+  - `ThermalLevel.h` 收紧温控曲线至 **CPU `82/88/93°C`**、**GPU `78/84/90°C`**。
+  - 新增 `configs/unixnu-v18.6-cool-16k.toml` 开启 `lite=1` 压制高耗电无用 Apple 后台服务（保留 SSH、iCloud 设置、AWDL、`sched-daemon-ecore=1`）。
+- **补丁与文档**：新增 `patches/v18.6-cool/` 全套 8 仓库差分补丁与 `submodule-pins.json`、新增 `docs/v18.6-cool-verification.md`。
+
 ## 2026-12-27 — `v18.4`（原生 16 KiB 全量上游同步 + 热压力服务）
 
 - **内核与平台源码同步**：`UniXNU` 合并 `upstream/main`（39 个落后提交）并保留 `#438/#441/#442/#444`；`UniXNU-sheng` 合并 `upstream/main`（80 个落后提交）及 PR `#260/#261/#262/#294/#323/#325/#326`；新增 `ShengChargeAuth` 结构体兼容字段使 `#323` 编译通过。
