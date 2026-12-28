@@ -65,7 +65,7 @@ jobs:
         run: |
           set -euo pipefail
           BREW="$(command -v brew)"
-          "$BREW" install bison
+          "$BREW" install bison glslang ninja
           BISON_PREFIX=$("$BREW" --prefix bison)
           echo "$BISON_PREFIX/bin" >> "$GITHUB_PATH"
           LLVM20=$("$BREW" --prefix llvm@20)
@@ -83,6 +83,8 @@ jobs:
           cargo --version
           rustup component list --installed --toolchain 1.98.0 | grep -q '^rust-src'
           "$LLVM20/bin/llvm-objcopy" --version | head -1
+          command -v glslangValidator
+          ninja --version
 
       - name: Prepare v18.6-cool source tree
         shell: bash
