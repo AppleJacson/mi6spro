@@ -1,0 +1,255 @@
+name: sheng v18.6-cool macOS kernel (intel)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    runs-on: macos-26-intel
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      GITHUB_TOKEN: ${{ github.token }}
+      UNIXNU_IPSW_JOBS: 16
+      UNIXNU_PAGE_SIZE: 16384
+      XNU_ARM64_16K_PAGES: 1
+    steps:
+      - name: Check out v18.6 build recipes
+        uses: actions/checkout@v4
+        with:
+          path: mi6spro
+
+      - name: Check out UniXNU at the v18.6 upstream core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ef97191f9624513d043f72de91f778d8e3f4f3d3
+          path: UniXNU
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Check out UniXNU-sheng at the v18.6 upstream device
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 82b9ecf61bb4509fd69581cc8e160cc4a2e81272
+          path: UniXNU-sheng
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Check out uefi-sheng sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf unifdef openssl@3 zstd blacktop/tap/ipsw glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          # Keep Homebrew llvm off PATH so Xcode clang compiles XNU/macOS.
+          {
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+
+      - name: Prepare v18.6-cool source tree
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # The apply script only sets submodule pins after its preflight checks.
+          # Fetch complete history for every pinned submodule so both the six
+          # patch bases and the final pins can be checked out by commit.
+          for path in \
+            UniXNU/drivers/NativeMetal \
+            UniXNU/drivers/Adreno740 \
+            UniXNU/drivers/GopFramebuffer \
+            UniXNU/drivers/AppleKeyStoreState \
+            UniXNU/drivers/ArmDTPlatform \
+            UniXNU/kits/XnuPrelink \
+            UniXNU-sheng/drivers/Ath12kWifi \
+            UniXNU-sheng/drivers/QcomIris \
+            UniXNU-sheng/drivers/QcomCamera \
+            UniXNU-sheng/drivers/QcomDwc3 \
+            UniXNU-sheng/drivers/ShengUfs
+          do
+            [ -e "$path/.git" ] || { echo "missing submodule: $path" >&2; exit 1; }
+            if [ "$(git -C "$path" rev-parse --is-shallow-repository)" = true ]; then
+              git -C "$path" fetch --unshallow origin
+            fi
+          done
+
+          # These are the exact commits the v18.6-cool patches were generated
+          # against. The apply script checks the patches before it pins them.
+          for entry in \
+            "UniXNU/drivers/NativeMetal 100be55dc19f8387753a0dee00e3eee9fc9fedf5" \
+            "UniXNU/drivers/Adreno740 f24b2ab38acba6ba0bfbde88f94f1d4bed8ffd31" \
+            "UniXNU/drivers/GopFramebuffer 94af491449d34c9bfea33aedc6fbd6008250aa8c" \
+            "UniXNU-sheng/drivers/Ath12kWifi aa9a1b024ffb5ca782fda6a4f43c23e32f5383af" \
+            "UniXNU-sheng/drivers/QcomIris 3944d594347d39c4723e6fb41ac37018483e13e5" \
+            "UniXNU-sheng/drivers/QcomCamera e84684dd850a3c9e4bd5dd3c1ed680af861c92af"
+          do
+            read -r path commit <<<"$entry"
+            git -C "$path" checkout --detach "$commit"
+          done
+
+          # Recursive submodule checkout can leave these two worktrees empty.
+          for path in UniXNU/drivers/AdrenoMetal UniXNU/drivers/ArmVirtPlatform; do
+            if [ -e "$path/.git" ]; then
+              git -C "$path" reset --hard HEAD
+            fi
+          done
+
+          # Ath12kWifi-main-to-v18.6-cool.patch contains a binary-only hunk for
+          # tools/__pycache__/source_fragments.cpython-312.pyc without a Git
+          # binary payload. Remove that hunk so git apply accepts the patch.
+          python3 - <<'PY'
+          from pathlib import Path
+          patch = Path("mi6spro/patches/v18.6-cool/Ath12kWifi-main-to-v18.6-cool.patch")
+          chunks = patch.read_bytes().split(b"diff --git ")
+          kept = [chunk for chunk in chunks
+                  if b"tools/__pycache__/source_fragments.cpython-312.pyc" not in chunk]
+          if len(kept) == len(chunks):
+              raise SystemExit("expected binary __pycache__ hunk not found")
+          patch.write_bytes(b"diff --git ".join(kept))
+          print(f"removed {len(chunks) - len(kept)} binary-only hunk(s) from {patch}")
+          PY
+
+          python3 mi6spro/scripts/apply_v18_6_cool_sources.py --workspace "$PWD" --apply 2>&1 | tee apply-v186.log
+
+          # The apply script can exit zero when a patch preflight failed.
+          grep -Fq 'static const char wanted[] = "macos"' UniXNU-sheng/drivers/ShengUfs/RootLayout.h \
+            || { echo "ShengUfs macos partition patch was not applied" >&2; exit 1; }
+          grep -Fq 'lite=1' UniXNU-sheng/board.toml \
+            || { echo "v18.6-cool board patch was not applied" >&2; exit 1; }
+
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("UniXNU-sheng/configs/sheng_macos_defconfig")
+          text = path.read_text()
+          old = 'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="C1A1BED5-0202-4E01-9131-99CA91627DA5"'
+          new = 'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="FB0FABCB-60AE-45AB-9F9D-3591D1BDAF41"'
+          if text.count(old) != 1:
+              raise SystemExit(f"expected one v18.6 default UUID, found {text.count(old)}")
+          text = text.replace(old, new)
+          if text.count(new) != 1:
+              raise SystemExit("replacement UUID is not unique")
+          path.write_text(text)
+          print("Data volume UUID set to FB0FABCB-60AE-45AB-9F9D-3591D1BDAF41")
+          PY
+
+          git -C UniXNU diff --stat > apply-v186.diffstat
+          git -C UniXNU-sheng diff --stat >> apply-v186.diffstat
+          for path in \
+            UniXNU/drivers/NativeMetal UniXNU/drivers/Adreno740 UniXNU/drivers/GopFramebuffer \
+            UniXNU-sheng/drivers/Ath12kWifi UniXNU-sheng/drivers/QcomIris UniXNU-sheng/drivers/QcomCamera \
+            UniXNU-sheng/drivers/ShengUfs
+          do
+            git -C "$path" diff --stat >> apply-v186.diffstat
+          done
+
+      - name: Fetch device firmware and Wi-Fi inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 UniXNU-sheng/scripts/extract-files.py --device UniXNU-sheng 2>&1 | tee prefetch-v186.log
+          python3 UniXNU-sheng/drivers/Ath12kWifi/tools/fetch-sources.py 2>&1 | tee -a prefetch-v186.log
+
+      - name: Configure and fetch UniXNU sources
+        working-directory: UniXNU
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig sheng_macos_defconfig -D ../UniXNU-sheng --os macos-27
+          ./unixnu fetch --os macos-27
+
+      - name: Build v18.6-cool 16K kernel
+        id: kernel
+        working-directory: UniXNU
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./unixnu kernel -D ../UniXNU-sheng --os macos-27
+
+      - name: Stage kernel artifacts
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          WORK=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+          for name in kernel/kernel.macho kernel/kernel.json kernel/kernel.map.json; do
+            if [ -f "$WORK/$name" ]; then
+              cp "$WORK/$name" "artifacts/$(basename "$name")"
+            fi
+          done
+          for name in xnu-inputs.json; do
+            if [ -f "$WORK/$name" ]; then
+              cp "$WORK/$name" "artifacts/$name"
+            fi
+          done
+          if [ -f UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/sheng/sheng.dtb ]; then
+            cp UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/sheng/sheng.dtb artifacts/sheng.dtb
+          fi
+          ls -la artifacts
+
+      - name: Upload kernel artifact
+        if: always() && steps.kernel.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: v186-kernel-macos
+          path: artifacts/
+          compression-level: 0
+          retention-days: 3
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v186-kernel-macos-logs
+          path: |
+            artifacts/
+            UniXNU/out/sheng/*/*/logs/*.log
+            UniXNU/out/sheng/*/*/logs/*.json
+            apply-v186.log
+            apply-v186.diffstat
+            prefetch-v186.log
+          retention-days: 3
