@@ -185,6 +185,14 @@ jobs:
           done
 
 
+      - name: Fetch precompiled 339-entry .nmir3 shader cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-delay 3 -o air-cache-official339.tar.gz \
+            "https://raw.githubusercontent.com/AppleJacson/mi6spro/main/assets/air-cache-official339.tar.gz"
+          echo "b69fed102213d9e5ec423304f4164b53be1bcbde6fb8ca1f6fe954e4b7236ca3  air-cache-official339.tar.gz" | shasum -a 256 -c -
+
       - name: Build NativeMetal bundle (macOS 27, 16K)
         id: build
         shell: bash
@@ -192,7 +200,7 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:$PATH"
           export UNIXNU_CODESIGN_PAGESIZE=16384
-          python3 UniXNU/scripts/build-native-metal-plugin.py             --target macos27             --source "$PWD/UniXNU/drivers/NativeMetal"             --pagesize 16384             --no-seed-cache             --out "$PWD/out-native-metal" 2>&1 | tee native-metal-build.log
+          python3 UniXNU/scripts/build-native-metal-plugin.py             --target macos27             --source "$PWD/UniXNU/drivers/NativeMetal"             --pagesize 16384             --no-seed-cache --air-cache-tar "$PWD/air-cache-official339.tar.gz"             --out "$PWD/out-native-metal" 2>&1 | tee native-metal-build.log
           cat bundle-receipt.json
 
       - name: Upload NativeMetal bundle
