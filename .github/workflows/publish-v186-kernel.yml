@@ -1,0 +1,37 @@
+name: publish v18.6-cool macOS kernel artifact
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download macOS-built kernel artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          gh run download 52268882834 --repo "${{ github.repository }}" --name v186-kernel-macos --dir out
+          find out -type f -printf '%P %s bytes\n' | sort | tee manifest.txt
+
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=v186-kernel-macos
+          if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$tag" out/* manifest.txt --repo "$REPO" --clobber
+          else
+            gh release create "$tag" out/* manifest.txt --repo "$REPO" \
+              --title "sheng v18.6-cool macOS kernel (27.3 26C5035r)" \
+              --notes "UniXNU v18.6-cool 16K kernel built on macos-26-intel with Xcode 26.6, workflow run 52268882834. Source recipe: .github/workflows/build-v186-kernel-intel-lean.yml"
+          fi
