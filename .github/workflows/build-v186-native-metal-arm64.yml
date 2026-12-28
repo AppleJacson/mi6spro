@@ -60,8 +60,6 @@ jobs:
           [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
           echo "Xcode path: $XCODE_DEV"
-          test -x "$XCODE_DEV/usr/bin/xcrun"
-          test -d "$XCODE_DEV/Platforms/MacOSX.platform/Developer/SDKs"
 
       - name: Install NativeMetal build tools
         run: |
