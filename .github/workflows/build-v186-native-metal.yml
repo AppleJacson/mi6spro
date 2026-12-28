@@ -64,7 +64,7 @@ jobs:
       - name: Install NativeMetal build tools
         run: |
           set -euo pipefail
-          brew install bison
+          brew install bison glslang ninja
           BISON_PREFIX=$(/usr/local/bin/brew --prefix bison)
           echo "$BISON_PREFIX/bin" >> "$GITHUB_PATH"
           LLVM20=$(/usr/local/bin/brew --prefix llvm@20)
@@ -81,6 +81,8 @@ jobs:
           cargo --version
           rustup component list --installed --toolchain 1.98.0 | grep -q '^rust-src'
           "$LLVM20/bin/llvm-objcopy" --version | head -1
+          command -v glslangValidator
+          ninja --version
 
       - name: Prepare v18.6-cool source tree
         shell: bash
