@@ -6,10 +6,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: v186-cool-kernel-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   kernel:
     runs-on: macos-26
